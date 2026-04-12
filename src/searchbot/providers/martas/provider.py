@@ -28,6 +28,7 @@ class MartasProvider(Provider):
         super().__init__(http)
         self._auth = auth
         self._pw = None
+        self._pw_browser = None
         self._pw_context = None
         self._pw_page = None
 
@@ -44,45 +45,60 @@ class MartasProvider(Provider):
         except Exception:
             pass
         try:
+            if self._pw_browser:
+                self._pw_browser.close()
+        except Exception:
+            pass
+        try:
             if self._pw:
                 self._pw.stop()
         except Exception:
             pass
         self._pw_page = None
         self._pw_context = None
+        self._pw_browser = None
         self._pw = None
 
     def _ensure_logged_in(self) -> None:
-        """Playwright ile login yap."""
-        if self._pw_page is not None:
-            # Zaten login olmuş
+        """Playwright ile login olur ve session oluşturur."""
+        if self._pw_page is not None and self._pw_context is not None and self._pw is not None:
             return
+
+        if not settings.martas_customer_code or not settings.martas_username or not settings.martas_password:
+            raise RuntimeError(
+                "Martas auto-login requires MARTAS_CUSTOMER_CODE, MARTAS_USERNAME and MARTAS_PASSWORD in .env"
+            )
 
         base_url = settings.martas_base_url.rstrip("/")
         
         self._pw = sync_playwright().start()
         
-        browser = self._pw.chromium.launch(
+        # Use a persistent context to keep session across runs and avoid repeated logins.
+        context = self._pw.chromium.launch_persistent_context(
+            user_data_dir=settings.martas_playwright_profile_dir,
             headless=settings.martas_playwright_headless,
+            viewport={"width": 1920, "height": 1080},
+            user_agent=settings.martas_user_agent
+            or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            locale="tr-TR",
+            timezone_id="Europe/Istanbul",
+            extra_http_headers={
+                "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+            },
             args=[
                 "--disable-blink-features=AutomationControlled",
                 "--disable-dev-shm-usage",
                 "--no-sandbox",
                 "--disable-setuid-sandbox",
                 "--disable-web-security",
-                "--disable-features=IsolateOrigins,site-per-process"
-            ]
+                "--disable-features=IsolateOrigins,site-per-process",
+            ],
         )
-        
-        self._pw_context = browser.new_context(
-            viewport={"width": 1920, "height": 1080},
-            user_agent=settings.martas_user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            locale="tr-TR",
-            timezone_id="Europe/Istanbul",
-            extra_http_headers={
-                "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-            }
-        )
+        self._pw_context = context
+        try:
+            self._pw_browser = getattr(context, "browser", None)
+        except Exception:
+            self._pw_browser = None
         
         # Automation detection'ı bypass et
         self._pw_context.add_init_script("""
@@ -109,13 +125,19 @@ class MartasProvider(Provider):
         # Login sayfasına git
         logger.info("Martas: Navigating to login page...")
         page.goto(f"{base_url}/web/login", wait_until="domcontentloaded")
-        time.sleep(3)
+
+        try:
+            page.wait_for_selector("input[name='customercode'], input[name='username'], input[name='password'], input[type='password']", timeout=10000)
+        except Exception:
+            pass
 
         # Login formunu doldur
         try:
             # Sayfayı bekle
-            page.wait_for_load_state("networkidle", timeout=10000)
-            time.sleep(2)
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=10000)
+            except Exception:
+                pass
 
             # Tüm input'ları bul - Angular form olabilir
             logger.info("Martas: Looking for login inputs...")
@@ -140,8 +162,11 @@ class MartasProvider(Provider):
             if not customer_input:
                 raise RuntimeError("Could not find customer code input")
             
-            customer_input.fill(settings.martas_customer_code)
-            time.sleep(0.5)
+            customer_input.fill(str(settings.martas_customer_code))
+            try:
+                page.keyboard.press("Tab")
+            except Exception:
+                pass
 
             # Kullanıcı adı - HTML'den: input[name='username']
             username_selectors = [
@@ -162,8 +187,11 @@ class MartasProvider(Provider):
             if not username_input:
                 raise RuntimeError("Could not find username input")
             
-            username_input.fill(settings.martas_username)
-            time.sleep(0.5)
+            username_input.fill(str(settings.martas_username))
+            try:
+                page.keyboard.press("Tab")
+            except Exception:
+                pass
 
             # Şifre - HTML'den: input[name='password'][type='password']
             password_selectors = [
@@ -185,8 +213,7 @@ class MartasProvider(Provider):
             if not password_input:
                 raise RuntimeError("Could not find password input")
             
-            password_input.fill(settings.martas_password)
-            time.sleep(0.5)
+            password_input.fill(str(settings.martas_password))
 
             # Login butonuna tıkla
             login_button_selectors = [
@@ -212,7 +239,10 @@ class MartasProvider(Provider):
             login_button.click()
             
             logger.info("Martas: Login form submitted, waiting for redirect...")
-            time.sleep(5)
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                pass
 
             # Popup kapatma - modal, dialog, close button vb.
             try:
@@ -239,13 +269,51 @@ class MartasProvider(Provider):
             except Exception as e:
                 logger.debug(f"Martas: Popup check failed: {e}")
 
-            # Token kontrolü - localStorage'da 't' var mı?
-            token = page.evaluate("() => (window.localStorage && window.localStorage.getItem('t')) || null")
-            
-            if token:
-                logger.info("Martas: Login successful! Token found.")
-            else:
-                logger.warning("Martas: Login may have failed - no token found")
+            # Token kontrolü - storage'da 't' var mı? (login sonrası biraz gecikebilir)
+            deadline = time.time() + int(settings.martas_playwright_login_timeout_seconds or 180)
+            token = ""
+            while time.time() < deadline:
+                try:
+                    # Popup varsa kapat (login sonrası borç/uyarı çıkabiliyor)
+                    for sel in (
+                        "button.ant-modal-close",
+                        "button[nz-modal-close]",
+                        "button:has-text('Kapat')",
+                        ".ant-modal-close",
+                        "button[aria-label='Close']",
+                    ):
+                        try:
+                            if page.locator(sel).count() > 0:
+                                page.locator(sel).first.click(timeout=800, force=True)
+                                break
+                        except Exception:
+                            continue
+                except Exception:
+                    pass
+
+                try:
+                    token = page.evaluate(
+                        "() => (window.sessionStorage && window.sessionStorage.getItem('t')) || (window.localStorage && window.localStorage.getItem('t')) || ''"
+                    )
+                except Exception:
+                    token = ""
+
+                if token and str(token).strip():
+                    logger.info("Martas: Login successful! Token found.")
+                    return
+
+                # Eğer hala login sayfasındaysak, beklemeye devam et
+                try:
+                    cur_url = str(getattr(page, "url", "") or "")
+                    if "/login" not in cur_url.lower() and "/web/login" not in cur_url.lower():
+                        # login'den çıktık ama token yoksa yine biraz bekle
+                        pass
+                except Exception:
+                    pass
+
+                time.sleep(1)
+
+            raise RuntimeError("Martas login failed: token not found (timeout)")
 
         except Exception as e:
             logger.error(f"Martas: Login failed: {e}")

@@ -28,6 +28,7 @@ class PlaywrightHandler:
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url
         self._pw = None
+        self._pw_browser = None
         self._pw_context = None
         self._pw_page = None
         atexit.register(self.cleanup)
@@ -37,12 +38,27 @@ class PlaywrightHandler:
         try:
             if self._pw_page is not None:
                 try:
+                    try:
+                        self._pw_page.evaluate(
+                            """() => { try { window.localStorage && window.localStorage.clear(); } catch (e) {} try { window.sessionStorage && window.sessionStorage.clear(); } catch (e) {} }"""
+                        )
+                    except Exception:
+                        pass
                     self._pw_page.close()
                 except Exception:
                     pass
             if self._pw_context is not None:
                 try:
+                    try:
+                        self._pw_context.clear_cookies()
+                    except Exception:
+                        pass
                     self._pw_context.close()
+                except Exception:
+                    pass
+            if self._pw_browser is not None:
+                try:
+                    self._pw_browser.close()
                 except Exception:
                     pass
             if self._pw is not None:
@@ -53,6 +69,7 @@ class PlaywrightHandler:
         finally:
             self._pw_page = None
             self._pw_context = None
+            self._pw_browser = None
             self._pw = None
 
     def get_cookie_header(self) -> str:
@@ -138,6 +155,103 @@ class PlaywrightHandler:
     def dismiss_popups(self, page: Any) -> bool:
         """Popup'ları kapatmaya çalışır."""
         dismissed = False
+
+        # Ant Design modal (e.g. "Borç Hatırlatma") can block the UI.
+        # Close it via the header X button or the footer "Kapat" button.
+        try:
+            modal = page.locator(".ant-modal-content, .ant-modal-wrap .ant-modal-content").first
+            if modal.count() > 0:
+                try:
+                    close_btn = page.locator(
+                        "button.ant-modal-close, button[nz-modal-close], button[aria-label='Close'], .ant-modal-wrap button.ant-modal-close, .ant-modal-wrap button[nz-modal-close], .ant-modal-wrap button[aria-label='Close']"
+                    ).first
+                    if close_btn.count() > 0:
+                        close_btn.click(timeout=1200, force=True)
+                        return True
+                except Exception:
+                    pass
+
+                try:
+                    kapat = page.locator(
+                        ".ant-modal-footer button:has-text('Kapat'), .ant-modal-wrap .ant-modal-footer button:has-text('Kapat')"
+                    ).first
+                    if kapat.count() > 0:
+                        kapat.click(timeout=1200, force=True)
+                        return True
+                except Exception:
+                    pass
+
+                try:
+                    page.keyboard.press("Escape")
+                    dismissed = True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # If the modal exists but click is intercepted by overlays, force a DOM-level click.
+        try:
+            forced = page.evaluate(
+                """() => {
+                  const root = document.querySelector('.ant-modal-wrap') || document;
+                  const q = (sel) => root.querySelector(sel) || document.querySelector(sel);
+                  const click = (el) => {
+                    if (!el) return false;
+                    try {
+                      el.scrollIntoView({ block: 'center', inline: 'center' });
+                    } catch (e) {}
+                    try {
+                      el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+                      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+                      el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+                      el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+                    } catch (e) {}
+                    try { el.click(); } catch (e) {}
+                    return true;
+                  };
+
+                  const modal = q('.ant-modal-content');
+                  if (!modal) return false;
+
+                  // Header close
+                  if (click(q('button[nz-modal-close]')) || click(q('button.ant-modal-close')) || click(q('button[aria-label="Close"]'))) {
+                    return true;
+                  }
+                  // Footer button
+                  const btns = Array.from(document.querySelectorAll('.ant-modal-footer button'));
+                  const kapat = btns.find(b => /kapat/i.test((b.innerText||'').trim()));
+                  if (click(kapat)) return true;
+
+                  // Last resort: remove modal from DOM
+                  const wrap = document.querySelector('.ant-modal-wrap');
+                  if (wrap) { wrap.remove(); return true; }
+                  const mask = document.querySelector('.ant-modal-mask');
+                  if (mask) { mask.remove(); return true; }
+                  return false;
+                }"""
+            )
+            if forced:
+                return True
+        except Exception:
+            pass
+
+        # Some modals appear a split-second after route change; retry once quickly.
+        try:
+            modal2 = page.locator(".ant-modal-content").first
+            if modal2.count() > 0:
+                try:
+                    time.sleep(0.2)
+                except Exception:
+                    pass
+                try:
+                    close_btn2 = page.locator("button.ant-modal-close, button[nz-modal-close], .ant-modal-close").first
+                    if close_btn2.count() > 0:
+                        close_btn2.click(timeout=1200, force=True)
+                        return True
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
         try:
             btn = page.locator(".swal-modal .swal-button--confirm, .swal-modal .swal-button").first
@@ -228,6 +342,7 @@ class PlaywrightHandler:
 
         if settings.otba_playwright_cdp_url:
             browser = pw.chromium.connect_over_cdp(settings.otba_playwright_cdp_url)
+            self._pw_browser = browser
             context = browser.contexts[0] if browser.contexts else browser.new_context()
             page = context.new_page()
         else:
@@ -235,6 +350,10 @@ class PlaywrightHandler:
                 user_data_dir=settings.otba_playwright_profile_dir,
                 headless=settings.otba_playwright_headless,
             )
+            try:
+                self._pw_browser = getattr(context, "browser", None)
+            except Exception:
+                self._pw_browser = None
             page = context.new_page()
 
         page.goto(f"{self.base_url}/web/b2b/search", wait_until="domcontentloaded")
@@ -482,6 +601,20 @@ class PlaywrightHandler:
                     except Exception:
                         pass
 
+                # A debt reminder modal may appear right after login and block the UI.
+                try:
+                    deadline2 = time.monotonic() + 3.0
+                    while time.monotonic() < deadline2:
+                        if not self.dismiss_popups(page):
+                            try:
+                                if page.locator(".ant-modal-content").count() == 0:
+                                    break
+                            except Exception:
+                                break
+                        time.sleep(0.2)
+                except Exception:
+                    pass
+
                 self.install_js_hooks(page)
                 return
 
@@ -548,6 +681,33 @@ class PlaywrightHandler:
         """Arama işlemini tetikler."""
         assert self._pw_page is not None
 
+        # Session may expire; if we're redirected back to login, re-login and return to search.
+        try:
+            cur_url = str(getattr(self._pw_page, "url", "") or "")
+        except Exception:
+            cur_url = ""
+        if "/web/login" in cur_url or cur_url.rstrip("/").endswith("/web/login"):
+            raise RuntimeError("Redirected to login")
+
+        # Popups (especially Ant Design modals) can appear after route changes and block typing.
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                dismissed = False
+                try:
+                    dismissed = self.dismiss_popups(self._pw_page)
+                except Exception:
+                    dismissed = False
+                try:
+                    if self._pw_page.locator(".ant-modal-content").count() == 0 and not dismissed:
+                        break
+                except Exception:
+                    if not dismissed:
+                        break
+                time.sleep(0.2)
+        except Exception:
+            pass
+
         candidates = [
             "textarea#searchInput",
             "textarea.productSearch",
@@ -562,17 +722,42 @@ class PlaywrightHandler:
             "input:not([type]):not([name*='cari' i]):not([id*='cari' i]):not([name*='customer' i]):not([id*='customer' i]):not([name*='user' i]):not([id*='user' i]):not([name*='login' i]):not([id*='login' i])",
         ]
 
-        inp = None
-        for sel in candidates:
-            loc = self._pw_page.locator(sel).first
+        def find_input(timeout_ms: int) -> Any | None:
+            for sel in candidates:
+                loc = self._pw_page.locator(sel).first
+                try:
+                    loc.wait_for(timeout=timeout_ms, state="visible")
+                    return loc
+                except Exception:
+                    continue
+            return None
+
+        inp = find_input(2500)
+        if inp is None:
+            # Recovery path: popups sometimes block the input or we're on a wrong route.
             try:
-                loc.wait_for(timeout=2500)
-                inp = loc
-                break
+                self.dismiss_popups(self._pw_page)
             except Exception:
-                continue
+                pass
+            try:
+                self._pw_page.goto(f"{self.base_url}/web/b2b/search", wait_until="domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+            try:
+                self._pw_page.wait_for_load_state("domcontentloaded", timeout=12000)
+            except Exception:
+                pass
+            try:
+                self.install_js_hooks(self._pw_page)
+            except Exception:
+                pass
+            inp = find_input(8000)
 
         if inp is None:
+            try:
+                logger.warning("Otobalaban Playwright: search input not found; url=%s", getattr(self._pw_page, "url", ""))
+            except Exception:
+                pass
             raise RuntimeError("Search input not found")
 
         try:

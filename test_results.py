@@ -13,50 +13,79 @@ from searchbot.core.http import HttpClient
 from searchbot.providers.otobalaban import OtobalabanProvider
 from searchbot.providers.adaoto import AdaOtoProvider
 from searchbot.providers.aksay import AkSayProvider
+from searchbot.providers.dega import DegaProvider
 from searchbot.providers.omurotomotiv import OmurOtomotivProvider
+from searchbot.providers.martas import MartasProvider
 
 
-def export_to_json(provider_name: str, results: list, query: str):
-    """Export results to JSON with specified headers."""
+def _product_to_row(product, provider_name: str, site: str) -> dict:
+    row = {
+        "SITE": site,
+        "PROVIDER": provider_name,
+        "STOK_KODU": product.stock_code or product.oem_code or "N/A",
+        "URUN_ADI": product.product_name,
+        "MARKA": product.brand or "N/A",
+        "OEM_NO": product.oem_code or "N/A",
+        "RESIM": product.image_url or "Yok",
+        "LISTE_FIYATI": float(product.price) if product.price else 0.0,
+        "KDVLI_LISTE_FIYATI": float(product.price) * 1.20 if product.price else 0.0,
+        "KDVSIZ_LISTE_FIYATI": float(product.price) if product.price else 0.0,
+        "KDVLI_MALIYET": float(product.price) * 1.20 if product.price else 0.0,
+        "STOK": product.stock or 0,
+        "DEPOLAR": [],
+    }
+
+    if product.warehouse_stock:
+        for ws in product.warehouse_stock:
+            row["DEPOLAR"].append(
+                {
+                    "DEPO_ADI": ws.get("warehouse", "N/A"),
+                    "STOK": ws.get("stock", 0),
+                }
+            )
+
+    if (not row["DEPOLAR"]) and getattr(product, "availability", None):
+        av = getattr(product, "availability", None)
+        if isinstance(av, dict):
+            for wh_name, info in av.items():
+                stock_val = 0
+                if isinstance(info, (int, float)):
+                    stock_val = int(info)
+                elif isinstance(info, dict):
+                    for k in ("stock", "miktar", "amount", "qty"):
+                        if info.get(k) is None:
+                            continue
+                        try:
+                            stock_val = int(info.get(k))
+                            break
+                        except Exception:
+                            continue
+                row["DEPOLAR"].append(
+                    {
+                        "DEPO_ADI": str(wh_name or "N/A"),
+                        "STOK": stock_val,
+                    }
+                )
+
+    return row
+
+
+def export_all_to_json(query: str, all_rows: list[dict]):
     output = {
-        "provider": provider_name,
         "query": query,
         "timestamp": datetime.now().isoformat(),
-        "total_products": len(results),
-        "products": []
+        "total_products": len(all_rows),
+        "products": all_rows,
     }
-    
-    for product in results:
-        product_data = {
-            "STOK_KODU": product.stock_code or product.oem_code or "N/A",
-            "URUN_ADI": product.product_name,
-            "MARKA": product.brand or "N/A",
-            "OEM_NO": product.oem_code or "N/A",
-            "RESIM": product.image_url or "Yok",
-            "LISTE_FIYATI": float(product.price) if product.price else 0.0,
-            "KDVLI_LISTE_FIYATI": float(product.price) * 1.20 if product.price else 0.0,
-            "KDVSIZ_LISTE_FIYATI": float(product.price) if product.price else 0.0,
-            "KDVLI_MALIYET": float(product.price) * 1.20 if product.price else 0.0,
-            "STOK": product.stock or 0,
-            "DEPOLAR": []
-        }
-        
-        if product.warehouse_stock:
-            for ws in product.warehouse_stock:
-                product_data["DEPOLAR"].append({
-                    "DEPO_ADI": ws.get('warehouse', 'N/A'),
-                    "STOK": ws.get('stock', 0)
-                })
-        
-        output["products"].append(product_data)
-    
-    filename = f"results_{provider_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+
+    filename = f"results_ALL_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     filepath = Path(__file__).parent / filename
-    
-    with open(filepath, 'w', encoding='utf-8') as f:
+
+    with open(filepath, "w", encoding="utf-8") as f:
         json.dump(output, f, ensure_ascii=False, indent=2)
-    
+
     print(f"✅ JSON exported: {filename}")
+    print(f"📄 Results saved to: {filepath}")
     return filepath
 
 
@@ -82,9 +111,6 @@ def test_provider(provider_class, name: str, test_query: str = "BOSCH"):
         print(f"📦 Found {len(results)} products")
         
         if results:
-            json_file = export_to_json(name, results, test_query)
-            print(f"📄 Results saved to: {json_file}")
-            
             print(f"\n📋 First 3 products:")
             for i, product in enumerate(results[:3], 1):
                 print(f"  {i}. {product.product_name[:50]}")
@@ -94,7 +120,7 @@ def test_provider(provider_class, name: str, test_query: str = "BOSCH"):
                 print(f"     KDV'li Liste Fiyatı: {float(product.price) * 1.20 if product.price else 'N/A'} TL")
                 print(f"     Stok: {product.stock or 'N/A'}")
                 if product.warehouse_stock:
-                    warehouses = ', '.join([f"{w['warehouse']}:{w['stock']}" for w in product.warehouse_stock[:3]])
+                    warehouses = ", ".join([f"{w['warehouse']}:{w['stock']}" for w in product.warehouse_stock[:3]])
                     print(f"     Depolar: {warehouses}")
                 print()
         
@@ -104,7 +130,8 @@ def test_provider(provider_class, name: str, test_query: str = "BOSCH"):
             "site": provider.site,
             "products": len(results),
             "time": elapsed,
-            "error": None
+            "error": None,
+            "rows": [_product_to_row(p, provider_name=name, site=provider.site) for p in results],
         }
         
     except Exception as e:
@@ -117,7 +144,8 @@ def test_provider(provider_class, name: str, test_query: str = "BOSCH"):
             "site": provider_class.site if hasattr(provider_class, 'site') else 'unknown',
             "products": 0,
             "time": 0,
-            "error": str(e)[:200]
+            "error": str(e)[:200],
+            "rows": [],
         }
 
 
@@ -131,13 +159,28 @@ def main():
         (OtobalabanProvider, "Otobalaban", "BOSCH"),
         (AdaOtoProvider, "AdaOto", "BOSCH"),
         (AkSayProvider, "AkSay", "BOSCH"),
+        (DegaProvider, "Dega", "BOSCH"),
+        (MartasProvider, "Martas", "BOSCH"),
         (OmurOtomotivProvider, "OmurOtomotiv", "BOSCH"),
     ]
     
     results = []
+    all_rows: list[dict] = []
+    seen: set[tuple[str, str, str, str]] = set()
     for provider_class, name, query in providers:
         result = test_provider(provider_class, name, query)
         results.append(result)
+        for row in result.get("rows") or []:
+            key = (
+                str(row.get("SITE") or ""),
+                str(row.get("OEM_NO") or ""),
+                str(row.get("URUN_ADI") or ""),
+                str(row.get("MARKA") or ""),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            all_rows.append(row)
         time.sleep(1)
     
     print("\n" + "="*60)
@@ -167,8 +210,13 @@ def main():
             if not r["success"]:
                 print(f"  • {r['provider']}: {r['error']}")
     
+    try:
+        export_all_to_json(query="BOSCH", all_rows=all_rows)
+    except Exception as e:
+        print(f"❌ Failed to export ALL JSON: {type(e).__name__}: {e}")
+
     print("\n" + "="*60)
-    print("✨ Test completed! JSON files created for each provider.")
+    print("✨ Test completed! Single JSON file created.")
     print("="*60 + "\n")
     
     return successful == len(results)

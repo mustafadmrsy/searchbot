@@ -226,69 +226,80 @@ class AkSayProvider(Provider):
                 pages_to_visit.append(page_no)
 
         # Fetch pages in parallel batches for much faster performance
-        async def fetch_page(page_no: int) -> tuple[int, str | None]:
+        async def fetch_page(client: httpx.AsyncClient, page_no: int) -> tuple[int, str | None]:
             page_url_with_param = f"{page_url}?radio=2&page={page_no}"
             try:
-                async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
-                    resp = await client.get(page_url_with_param, headers=headers)
-                    if resp.status_code >= 400:
-                        logger.warning("Ak-Say page %s returned %s", page_no, resp.status_code)
-                        return (page_no, None)
-                    return (page_no, resp.text)
+                resp = await client.get(page_url_with_param, headers=headers)
+                if resp.status_code >= 400:
+                    logger.warning("Ak-Say page %s returned %s", page_no, resp.status_code)
+                    return (page_no, None)
+                return (page_no, resp.text)
             except httpx.HTTPError as exc:
                 logger.warning("Ak-Say page %s fetch failed: %s", page_no, exc)
                 return (page_no, None)
 
-        async def fetch_batch(page_numbers: list[int]) -> list[tuple[int, str | None]]:
-            tasks = [fetch_page(pn) for pn in page_numbers]
+        async def fetch_batch(client: httpx.AsyncClient, page_numbers: list[int]) -> list[tuple[int, str | None]]:
+            tasks = [fetch_page(client, pn) for pn in page_numbers]
             return await asyncio.gather(*tasks)
 
-        # Process pages in batches of 30 for maximum speed (complete in <1 min)
-        batch_size = 30
-        while pages_to_visit:
-            # Get next batch of pages
-            batch = []
-            for _ in range(batch_size):
-                if not pages_to_visit:
-                    break
-                page_no = pages_to_visit.popleft()
-                if page_no in visited_pages:
-                    continue
-                if page_no > settings.aksay_max_pages:
-                    continue
-                batch.append(page_no)
-            
-            if not batch:
-                break
-            
-            # Fetch batch in parallel
-            try:
-                results = asyncio.run(fetch_batch(batch))
-            except Exception as exc:
-                logger.warning("Ak-Say batch fetch failed: %s", exc)
-                continue
-            
-            # Process results
-            for page_no, html in results:
-                if html is None:
-                    continue
-                
-                visited_pages.add(page_no)
-                page_rows = self._parse_products(html)
-                if page_rows:
-                    logger.info("Ak-Say HTML parse produced %d rows (page %s)", len(page_rows), page_no)
-                    all_rows.extend(page_rows)
-                
-                # Extract more page numbers from this page
-                page_soup = BeautifulSoup(html, "html.parser")
-                for extra_page in self._extract_page_numbers(page_soup):
-                    if (
-                        extra_page > 1
-                        and extra_page <= settings.aksay_max_pages
-                        and extra_page not in visited_pages
-                        and extra_page not in pages_to_visit
-                    ):
-                        pages_to_visit.append(extra_page)
+        async def run_pagination() -> list[NormalizedProduct]:
+            timeout = httpx.Timeout(settings.request_timeout_seconds)
+            limits = httpx.Limits(max_connections=30, max_keepalive_connections=30)
+            async with httpx.AsyncClient(timeout=timeout, limits=limits) as client:
+                max_pages = int(getattr(settings, "aksay_max_pages", 10) or 10)
+                if max_pages < 1:
+                    max_pages = 1
+                if max_pages > 10:
+                    max_pages = 10
+                # Process pages in batches of 30 for maximum speed (complete in <1 min)
+                batch_size = 30
+                while pages_to_visit:
+                    batch: list[int] = []
+                    for _ in range(batch_size):
+                        if not pages_to_visit:
+                            break
+                        page_no = pages_to_visit.popleft()
+                        if page_no in visited_pages:
+                            continue
+                        if page_no > max_pages:
+                            continue
+                        batch.append(page_no)
+
+                    if not batch:
+                        break
+
+                    try:
+                        results = await fetch_batch(client, batch)
+                    except Exception as exc:
+                        logger.warning("Ak-Say batch fetch failed: %s", exc)
+                        continue
+
+                    for page_no, html in results:
+                        if html is None:
+                            continue
+
+                        visited_pages.add(page_no)
+                        page_rows = self._parse_products(html)
+                        if page_rows:
+                            logger.info("Ak-Say HTML parse produced %d rows (page %s)", len(page_rows), page_no)
+                            all_rows.extend(page_rows)
+
+                        page_soup = BeautifulSoup(html, "html.parser")
+                        for extra_page in self._extract_page_numbers(page_soup):
+                            if (
+                                extra_page > 1
+                                and extra_page <= max_pages
+                                and extra_page not in visited_pages
+                                and extra_page not in pages_to_visit
+                            ):
+                                pages_to_visit.append(extra_page)
+
+            return all_rows
+
+        try:
+            all_rows = asyncio.run(run_pagination())
+        except Exception as exc:
+            logger.warning("Ak-Say pagination failed: %s", exc)
 
         if not all_rows:
             logger.warning("Ak-Say parse returned 0 rows for query '%s'", query)

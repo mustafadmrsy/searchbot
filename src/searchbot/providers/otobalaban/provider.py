@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from decimal import Decimal
 from typing import Any
 
@@ -57,7 +58,12 @@ class OtobalabanProvider(Provider):
         codes_by_pc = dom_data.get("codesByProductCode", {})
 
         if not codes_by_id and not codes_by_pc:
-            codes = pw.collect_stock_codes_via_scroll(max_seconds=90.0, expected_count=len(rows))
+            # DOM üzerinden kod toplama çok pahalı olabiliyor; yine dene ama süreyi sınırlayıp
+            # expected_count ile erken çıkmasını sağla.
+            expected = len(rows)
+            if expected > 400:
+                expected = 400
+            codes = pw.collect_stock_codes_via_scroll(max_seconds=25.0, expected_count=expected)
             if not codes:
                 return
             for idx, row in enumerate(rows):
@@ -136,18 +142,44 @@ class OtobalabanProvider(Provider):
         except Exception:
             pass
 
-        pw.trigger_search(query)
-
         try:
-            pw._pw_page.wait_for_response(
-                lambda r: "/Service/JsonService.svc/" in (r.url or ""), timeout=20000
-            )
-            logger.debug("Otobalaban Playwright: API response received")
+            pw.trigger_search(query)
         except Exception as e:
-            logger.debug("Otobalaban Playwright: wait_for_response timeout: %s", e)
+            msg = str(e or "")
+            if "Redirected to login" in msg or "Search input not found" in msg:
+                try:
+                    logger.warning("Otobalaban Playwright: retrying after auth/ui failure: %s", msg)
+                except Exception:
+                    pass
+                try:
+                    self._cleanup_playwright()
+                except Exception:
+                    pass
+                pw = self._get_playwright()
+                pw.ensure_logged_in()
+                try:
+                    pw._pw_page.goto(f"{pw.base_url}/web/b2b/search", wait_until="domcontentloaded")
+                except Exception:
+                    pass
+                try:
+                    pw._pw_page.wait_for_load_state("domcontentloaded", timeout=10000)
+                except Exception:
+                    pass
+                pw.trigger_search(query)
+            else:
+                raise
 
-        import time
-        time.sleep(3)
+        # Some Playwright builds/bindings (especially when frozen) may not expose wait_for_response.
+        # Poll for captured responses instead.
+        poll_deadline = time.monotonic() + 20.0
+        while time.monotonic() < poll_deadline and not captured_rows and not search_response_data.get("data"):
+            try:
+                if pw._pw_page is not None and hasattr(pw._pw_page, "wait_for_timeout"):
+                    pw._pw_page.wait_for_timeout(250)
+                else:
+                    time.sleep(0.25)
+            except Exception:
+                time.sleep(0.25)
 
         try:
             pw._pw_page.wait_for_selector("datatable-body-row", timeout=15000, state="attached")
@@ -155,7 +187,16 @@ class OtobalabanProvider(Provider):
         except Exception as e:
             logger.debug("Otobalaban Playwright: datatable wait failed: %s", e)
 
-        time.sleep(2)
+        # Give a brief window for RemainingProducts to arrive after the table attaches.
+        extra_deadline = time.monotonic() + 3.0
+        while time.monotonic() < extra_deadline and not captured_rows:
+            try:
+                if pw._pw_page is not None and hasattr(pw._pw_page, "wait_for_timeout"):
+                    pw._pw_page.wait_for_timeout(200)
+                else:
+                    time.sleep(0.2)
+            except Exception:
+                time.sleep(0.2)
 
         try:
             pw._pw_context.remove_listener("response", on_response)

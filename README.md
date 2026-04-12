@@ -51,11 +51,7 @@
 
  ## Konfigürasyon (.env)
 
- Proje ayarları `.env` üzerinden okunur (exe çalıştırıldığında `.env`, exe ile aynı dizinden de okunabilir). Örnek şablon için `.env.example` dosyasını kopyalayın:
-
- ```bash
- copy .env.example .env
- ```
+ Proje ayarları `.env` üzerinden okunur
 
  Tüm olası ayarlar `src/searchbot/core/config.py` içindedir. İhtiyacınız olan site(ler)e göre ilgili alanları doldurmanız yeterlidir.
 

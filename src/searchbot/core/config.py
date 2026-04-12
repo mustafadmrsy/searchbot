@@ -120,6 +120,7 @@ class Settings(BaseSettings):
     ada_playwright_profile_dir: str = ".playwright/adaoto"
     ada_playwright_login_timeout_seconds: int = 180
     ada_playwright_cdp_url: str | None = None
+    ada_playwright_clear_storage_on_cleanup: bool = False
 
     omur_base_url: str = "https://b2b.omurotomotiv.com.tr"
     omur_authorization: str | None = None
@@ -153,6 +154,12 @@ class Settings(BaseSettings):
     martas_playwright_headless: bool = False
     martas_playwright_profile_dir: str = ".playwright/martas"
     martas_playwright_login_timeout_seconds: int = 180
+
+    onlineparca_base_url: str = "https://onlineparca.com"
+    onlineparca_username: str | None = None
+    onlineparca_password: str | None = None
+    onlineparca_user_agent: str | None = None
+
 
 
 settings = Settings()

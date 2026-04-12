@@ -42,78 +42,33 @@ class AdaOtoProvider(Provider):
 
     def search(self, query: str) -> list[NormalizedProduct]:
         """Ürün araması yapar - eski working kod mantığı."""
+        if not settings.ada_use_playwright:
+            raise RuntimeError("AdaOto requires Playwright mode (ADA_USE_PLAYWRIGHT=true)")
+
+        pw = self._get_playwright()
         try:
-            # Playwright ile UI'dan arama tetikle ve response'ları yakala
-            if settings.ada_use_playwright:
-                pw = self._get_playwright()
-                
-                # UI'dan arama tetikle ve API response'larını yakala
-                rows = pw.trigger_search_and_capture(query)
-                
-                logger.info(f"UI'dan {len(rows)} ürün yakalandı")
-                
-                # Normalize et
-                products: list[NormalizedProduct] = []
-                for row in rows:
-                    product = self._normalize_product(row)
-                    if product:
-                        products.append(product)
-                
-                logger.info(f"Toplam {len(products)} ürün normalize edildi")
-                return products
-            else:
-                raise RuntimeError("AdaOto requires Playwright mode (ADA_USE_PLAYWRIGHT=true)")
-                
+            # UI'dan arama tetikle ve API response'larını yakala
+            rows = pw.trigger_search_and_capture(query)
+
+            logger.info(f"UI'dan {len(rows)} ürün yakalandı")
+
+            # Normalize et
+            products: list[NormalizedProduct] = []
+            for row in rows:
+                product = self._normalize_product(row)
+                if product:
+                    products.append(product)
+
+            logger.info(f"Toplam {len(products)} ürün normalize edildi")
+            return products
         except Exception as e:
             logger.error(f"AdaOto search hatası: {e}")
             return []
-            
-            # İlk sonuçları al
-            products = search_result.get("ResultList", [])
-            search_id = search_result.get("SearchID", 0)
-            
-            logger.info(f"İlk aramada {len(products)} ürün bulundu. SearchID: {search_id}")
-
-            # Eğer daha fazla ürün varsa RemainingProducts ile çek
-            if len(products) > 0 and search_id:
-                # İlk batch'teki ürün ID'lerini al
-                product_ids = [p.get("ID") for p in products if p.get("ID")]
-                
-                # Kalan ürünleri çek (eğer varsa)
-                try:
-                    remaining_result = self._api_client.get_remaining_products(
-                        product_ids=product_ids,
-                        search_id=search_id,
-                        last_even_odd=products[-1].get("EvenOdd", False) if products else False
-                    )
-                    
-                    remaining_str = remaining_result.get("RemainingProductsResult", "[]")
-                    import json
-                    remaining_products = json.loads(remaining_str) if isinstance(remaining_str, str) else remaining_str
-                    
-                    if remaining_products:
-                        logger.info(f"RemainingProducts ile {len(remaining_products)} ek ürün bulundu")
-                        products.extend(remaining_products)
-                except Exception as e:
-                    logger.warning(f"RemainingProducts hatası (devam ediliyor): {e}")
-
-            # Normalize et
-            normalized = []
-            for product in products:
-                try:
-                    norm = self._normalize_product(product)
-                    if norm:
-                        normalized.append(norm)
-                except Exception as e:
-                    logger.warning(f"Ürün normalize hatası: {e}")
-                    continue
-
-            logger.info(f"Toplam {len(normalized)} ürün normalize edildi")
-            return normalized
-
-        except Exception as e:
-            logger.error(f"AdaOto search hatası: {e}", exc_info=True)
-            return []
+        finally:
+            try:
+                self._cleanup_playwright()
+            except Exception:
+                pass
 
     def _normalize_product(self, row: dict[str, Any]) -> NormalizedProduct | None:
         """Ürün verisini normalize eder."""

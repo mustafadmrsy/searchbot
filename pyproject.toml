@@ -13,11 +13,14 @@ dependencies = [
   "pydantic==2.9.2",
   "pydantic-settings==2.6.1",
   "tenacity==9.0.0",
+  "fastapi==0.115.6",
+  "uvicorn==0.32.1",
 ]
 
 [project.scripts]
 searchbot = "searchbot.cli:main"
 searchbot-gui = "searchbot.gui_app:main"
+searchbot-web = "searchbot.web_app:main"
 
  [build-system]
  requires = ["setuptools>=69", "wheel"]

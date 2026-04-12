@@ -21,6 +21,7 @@ class PlaywrightHandler:
     def __init__(self, base_url: str) -> None:
         self.base_url = base_url
         self._pw = None
+        self._pw_browser = None
         self._pw_context = None
         self._pw_page = None
         atexit.register(self.cleanup)
@@ -30,12 +31,29 @@ class PlaywrightHandler:
         try:
             if self._pw_page is not None:
                 try:
+                    if settings.ada_playwright_clear_storage_on_cleanup:
+                        try:
+                            self._pw_page.evaluate(
+                                """() => { try { window.localStorage && window.localStorage.clear(); } catch (e) {} try { window.sessionStorage && window.sessionStorage.clear(); } catch (e) {} }"""
+                            )
+                        except Exception:
+                            pass
                     self._pw_page.close()
                 except Exception:
                     pass
             if self._pw_context is not None:
                 try:
+                    if settings.ada_playwright_clear_storage_on_cleanup:
+                        try:
+                            self._pw_context.clear_cookies()
+                        except Exception:
+                            pass
                     self._pw_context.close()
+                except Exception:
+                    pass
+            if self._pw_browser is not None:
+                try:
+                    self._pw_browser.close()
                 except Exception:
                     pass
             if self._pw is not None:
@@ -46,6 +64,7 @@ class PlaywrightHandler:
         finally:
             self._pw_page = None
             self._pw_context = None
+            self._pw_browser = None
             self._pw = None
 
     def get_cookie_header(self) -> str:
@@ -162,11 +181,17 @@ class PlaywrightHandler:
         if self._pw_page is not None and self._pw_context is not None:
             return
 
+        if not settings.ada_username or not settings.ada_password:
+            raise RuntimeError(
+                "AdaOto auto-login requires ADA_USERNAME and ADA_PASSWORD (and optionally ADA_CUSTOMER_CODE)."
+            )
+
         pw = sync_playwright().start()
         self._pw = pw
 
         if settings.ada_playwright_cdp_url:
             browser = pw.chromium.connect_over_cdp(settings.ada_playwright_cdp_url)
+            self._pw_browser = browser
             context = browser.contexts[0] if browser.contexts else browser.new_context()
             page = context.new_page()
         else:
@@ -174,9 +199,28 @@ class PlaywrightHandler:
                 user_data_dir=settings.ada_playwright_profile_dir,
                 headless=settings.ada_playwright_headless,
             )
+            try:
+                self._pw_browser = getattr(context, "browser", None)
+            except Exception:
+                self._pw_browser = None
             page = context.new_page()
 
         page.goto(f"{self.base_url}/web/login", wait_until="domcontentloaded")
+
+        try:
+            token = page.evaluate(
+                "() => (window.localStorage && window.localStorage.getItem('t')) || (window.sessionStorage && window.sessionStorage.getItem('t'))"
+            )
+        except Exception:
+            token = None
+        if token and str(token).strip():
+            self._pw_context = context
+            self._pw_page = page
+            try:
+                page.goto(f"{self.base_url}/web/b2b/search", wait_until="domcontentloaded", timeout=10000)
+            except Exception:
+                pass
+            return
 
         try:
             page.on(
@@ -195,9 +239,6 @@ class PlaywrightHandler:
 
         def maybe_auto_login() -> None:
             nonlocal attempted_auto_login, last_auto_login_ts, last_auto_login_url
-            if not settings.ada_username or not settings.ada_password:
-                return
-
             try:
                 cur_url = str(getattr(page, "url", "") or "")
             except Exception:
@@ -286,7 +327,7 @@ class PlaywrightHandler:
                 except Exception as e:
                     logger.debug(f"AdaOto: Şifre doldurulamadı: {e}")
 
-                time.sleep(0.5)
+                time.sleep(0.2)
 
                 # Giriş butonuna tıkla
                 login_clicked = False
@@ -319,21 +360,20 @@ class PlaywrightHandler:
                 logger.debug(f"AdaOto: Login form doldurma hatası: {e}")
 
             try:
-                page.wait_for_load_state("networkidle", timeout=8000)
+                page.wait_for_load_state("domcontentloaded", timeout=6000)
             except Exception:
-                try:
-                    page.wait_for_load_state("domcontentloaded", timeout=8000)
-                except Exception:
-                    pass
+                pass
 
             # Login sonrası popup'ları kapat
-            time.sleep(3)
+            time.sleep(0.8)
             self.dismiss_popups(page)
-            time.sleep(1)
+            time.sleep(0.4)
             self.dismiss_popups(page)
 
         deadline = time.time() + settings.ada_playwright_login_timeout_seconds
         last_popup_check = 0.0
+        last_debug_log = 0.0
+        last_auto_login_attempt = 0.0
         
         while time.time() < deadline:
             now = time.time()
@@ -343,9 +383,7 @@ class PlaywrightHandler:
                 popup_dismissed = self.dismiss_popups(page)
                 if popup_dismissed:
                     logger.debug("AdaOto: Popup kapatıldı, login deneniyor...")
-                    time.sleep(1)
                     maybe_auto_login()
-                    time.sleep(1)
                 last_popup_check = now
             
             # Token kontrolü - localStorage veya sessionStorage'da 't' var mı?
@@ -356,23 +394,41 @@ class PlaywrightHandler:
             except Exception:
                 token = None
 
-            if token and str(token).strip():
+            # Bazı hesaplarda token storage'a yazılmayabiliyor. Bu durumda sayfaya erişim
+            # (örn. search input'un görünmesi) ile login'i doğrula.
+            logged_in_by_dom = False
+            try:
+                if "/web/login" not in str(getattr(page, "url", "") or ""):
+                    loc = page.locator("textarea#searchInput, textarea.productSearch, input[placeholder*='Ara' i]").first
+                    if loc.count() > 0:
+                        try:
+                            loc.wait_for(timeout=700, state="visible")
+                            logged_in_by_dom = True
+                        except Exception:
+                            pass
+            except Exception:
+                logged_in_by_dom = False
+
+            if (token and str(token).strip()) or logged_in_by_dom:
                 self._pw_context = context
                 self._pw_page = page
                 
-                logger.info("AdaOto Playwright: Token bulundu! Login başarılı!")
+                if token and str(token).strip():
+                    logger.info("AdaOto Playwright: Token bulundu! Login başarılı!")
+                else:
+                    logger.info("AdaOto Playwright: Login başarılı (DOM doğrulandı; token storage boş olabilir)")
                 
                 # Login başarılı, son bir kez popup'ları temizle
-                time.sleep(2)
+                time.sleep(0.6)
                 self.dismiss_popups(page)
-                time.sleep(1)
+                time.sleep(0.3)
                 self.dismiss_popups(page)
                 
                 # Search sayfasına git (API çağrıları için gerekli - eski kodda böyle)
                 try:
                     logger.info("AdaOto: Navigating to /web/b2b/search...")
                     page.goto(f"{self.base_url}/web/b2b/search", wait_until="domcontentloaded", timeout=10000)
-                    time.sleep(2)
+                    time.sleep(0.6)
                     self.dismiss_popups(page)
                     logger.info("AdaOto: Search page loaded successfully")
                 except Exception as e:
@@ -381,11 +437,14 @@ class PlaywrightHandler:
                 return
 
             # Token yoksa login dene
-            maybe_auto_login()
+            if (now - last_auto_login_attempt) >= 2.0:
+                last_auto_login_attempt = now
+                maybe_auto_login()
             
-            time.sleep(0.5)
+            time.sleep(0.2)
 
-            if int(time.time()) % 10 == 0:
+            if (now - last_debug_log) >= 10.0:
+                last_debug_log = now
                 try:
                     token_dbg = None
                     try:
@@ -401,11 +460,9 @@ class PlaywrightHandler:
                 except Exception:
                     pass
 
-            time.sleep(1)
+            time.sleep(0.2)
 
-        raise RuntimeError(
-            "Playwright login timeout. Tarayıcı penceresi açıldı; lütfen AdaOto'ya giriş yapın ve tekrar deneyin."
-        )
+        raise RuntimeError("AdaOto Playwright auto-login timed out")
 
     def trigger_search_and_capture(self, query: str) -> list[dict[str, Any]]:
         """UI'dan arama tetikle ve API response'larını yakala (eski kod mantığı)."""
@@ -415,22 +472,32 @@ class PlaywrightHandler:
 
         # Navigate to search page
         logger.info("AdaOto: Navigating to search page...")
-        self._pw_page.goto(f"{self.base_url}/web/b2b/search", wait_until="domcontentloaded")
-        time.sleep(3)
+        try:
+            if "/web/b2b/search" not in (self._pw_page.url or ""):
+                self._pw_page.goto(f"{self.base_url}/web/b2b/search", wait_until="domcontentloaded", timeout=10000)
+        except Exception:
+            self._pw_page.goto(f"{self.base_url}/web/b2b/search", wait_until="domcontentloaded", timeout=10000)
+        try:
+            self._pw_page.wait_for_load_state("domcontentloaded", timeout=6000)
+        except Exception:
+            pass
         logger.info("AdaOto: Search page loaded")
         
         # Click "Stokta Olanlar" button
         try:
             stock_button = self._pw_page.locator("div.stockOptionsBtn input[type='radio'][value='2']")
             stock_button.click()
-            time.sleep(1)
+            try:
+                self._pw_page.wait_for_timeout(250)
+            except Exception:
+                pass
             logger.info("AdaOto: Clicked 'Stokta Olanlar' button")
         except Exception as e:
             logger.warning("AdaOto: Failed to click 'Stokta Olanlar' button: %s", e)
 
         # Setup response/request capture
-        captured_product_search = []
-        captured_remaining = []
+        captured_product_search_rows: list[dict[str, Any]] = []
+        captured_remaining_rows: list[dict[str, Any]] = []
 
         def on_response(resp: Any) -> None:
             try:
@@ -440,10 +507,42 @@ class PlaywrightHandler:
                 if resp.status != 200:
                     return
 
-                if "ProductSearch" in url:
-                    captured_product_search.append(resp)
-                elif "RemainingProducts" in url:
-                    captured_remaining.append(resp)
+                try:
+                    data = resp.json()
+                except Exception:
+                    return
+
+                if "RemainingProducts" in url:
+                    raw = None
+                    try:
+                        raw = data.get("RemainingProductsResult")
+                    except Exception:
+                        raw = None
+                    if raw:
+                        try:
+                            payload = json.loads(raw) if isinstance(raw, str) else raw
+                        except Exception:
+                            payload = None
+                        if isinstance(payload, dict):
+                            parsed_rows = payload.get("ResultDetailed", [])
+                            if isinstance(parsed_rows, list) and parsed_rows:
+                                captured_remaining_rows.extend([r for r in parsed_rows if isinstance(r, dict)])
+                elif "ProductSearch" in url:
+                    raw = None
+                    try:
+                        raw = data.get("ProductSearchResult")
+                    except Exception:
+                        raw = None
+                    if raw:
+                        try:
+                            search_payload = json.loads(raw) if isinstance(raw, str) else raw
+                        except Exception:
+                            search_payload = None
+                        if isinstance(search_payload, dict):
+                            inline_rows = search_payload.get("ResultDetailed", [])
+                            if isinstance(inline_rows, list) and inline_rows:
+                                captured_product_search_rows.clear()
+                                captured_product_search_rows.extend([r for r in inline_rows if isinstance(r, dict)])
             except Exception:
                 pass
 
@@ -466,18 +565,39 @@ class PlaywrightHandler:
         except Exception as e:
             logger.warning("AdaOto: Failed to trigger search: %s", e)
 
-        # Wait for ProductSearch response
-        try:
-            logger.info("AdaOto: Waiting for ProductSearch response...")
-            with self._pw_context.expect_event("response", predicate=lambda r: "/Service/JsonService.svc/ProductSearch" in r.url, timeout=20000):
-                pass
-            logger.info("AdaOto: ProductSearch response received!")
-        except Exception as e:
-            logger.warning("AdaOto: ProductSearch timeout: %s", e)
+        # Wait for API responses (ProductSearch or RemainingProducts)
+        capture_timeout_s = float(getattr(settings, "request_timeout_seconds", 30) or 30)
+        capture_timeout_s = max(8.0, min(25.0, capture_timeout_s))
+        deadline = time.time() + capture_timeout_s
+        logger.info("AdaOto: Waiting for API responses...")
+        while time.time() < deadline:
+            if captured_product_search_rows or captured_remaining_rows:
+                break
+            try:
+                self._pw_page.wait_for_timeout(250)
+            except Exception:
+                time.sleep(0.25)
+
+        # RemainingProducts sometimes arrives later than ProductSearch
+        if captured_product_search_rows and not captured_remaining_rows:
+            extra_s = max(2.0, min(6.0, capture_timeout_s / 4.0))
+            extra_deadline = time.time() + extra_s
+            while time.time() < extra_deadline and not captured_remaining_rows:
+                try:
+                    self._pw_page.wait_for_timeout(250)
+                except Exception:
+                    time.sleep(0.25)
 
         # Wait for results to load
         logger.info("AdaOto: Waiting for results to load...")
-        time.sleep(5)
+        try:
+            self._pw_page.wait_for_selector(
+                "div.productCode-cell, datatable-body-row, [role='row']",
+                timeout=8000,
+                state="attached",
+            )
+        except Exception:
+            pass
 
         # Depo isimlerini DOM'dan çek
         warehouse_names = {}
@@ -499,7 +619,10 @@ class PlaywrightHandler:
         # Stok kodlarını DOM'dan çek - productCode-cell class'ından
         product_codes = {}
         try:
-            time.sleep(2)  # Ürünlerin yüklenmesini bekle
+            try:
+                self._pw_page.wait_for_selector("div.productCode-cell", timeout=4000, state="attached")
+            except Exception:
+                pass
             code_cells = self._pw_page.locator("div.productCode-cell").all()
             for idx, cell in enumerate(code_cells):
                 try:
@@ -534,46 +657,41 @@ class PlaywrightHandler:
 
         rows: list[dict[str, Any]] = []
 
-        # Try captured RemainingProducts responses
-        for resp in captured_remaining:
+        # Prefer RemainingProducts (more complete), otherwise fallback to ProductSearch inline rows.
+        if captured_remaining_rows:
+            parsed_rows = captured_remaining_rows
             try:
-                data = resp.json()
-                raw = data.get("RemainingProductsResult")
-                if raw:
-                    payload = json.loads(raw) if isinstance(raw, str) else raw
-                    parsed_rows = payload.get("ResultDetailed", [])
-                    if parsed_rows:
-                        logger.debug(f"RemainingProducts sample row keys: {list(parsed_rows[0].keys()) if parsed_rows else []}")
-                        # Depo isimlerini ve stok kodlarını ekle
-                        for idx, row in enumerate(parsed_rows):
-                            row["_warehouse_names"] = warehouse_names
-                            # DOM'dan gelen stok kodunu ekle
-                            if idx in product_codes:
-                                row["_product_code_dom"] = product_codes[idx]
-                        rows.extend(parsed_rows)
+                logger.debug(
+                    "RemainingProducts sample row keys: %s",
+                    list(parsed_rows[0].keys()) if parsed_rows else [],
+                )
             except Exception:
-                continue
+                pass
+            for idx, row in enumerate(parsed_rows):
+                row["_warehouse_names"] = warehouse_names
+                if idx in product_codes:
+                    row["_product_code_dom"] = product_codes[idx]
+            rows.extend(parsed_rows)
 
         # Try ProductSearch inline results
-        if not rows and captured_product_search:
+        if not rows and captured_product_search_rows:
             try:
-                data = captured_product_search[-1].json()
-                raw = data.get("ProductSearchResult")
-                if raw:
-                    search_payload = json.loads(raw) if isinstance(raw, str) else raw
-                    inline_rows = search_payload.get("ResultDetailed", [])
-                    if inline_rows:
-                        logger.info(f"ProductSearch sample row: {json.dumps(inline_rows[0], ensure_ascii=False)[:1000]}")
-                        # Availability detaylarını da logla
-                        if inline_rows[0].get("Availability"):
-                            logger.info(f"Availability sample: {json.dumps(inline_rows[0]['Availability'][:2], ensure_ascii=False)}")
-                        # Depo isimlerini ve stok kodlarını ekle
-                        for idx, row in enumerate(inline_rows):
-                            row["_warehouse_names"] = warehouse_names
-                            # DOM'dan gelen stok kodunu ekle
-                            if idx in product_codes:
-                                row["_product_code_dom"] = product_codes[idx]
-                        rows.extend(inline_rows)
+                inline_rows = captured_product_search_rows
+                if inline_rows:
+                    logger.info(
+                        "ProductSearch sample row: %s",
+                        json.dumps(inline_rows[0], ensure_ascii=False)[:1000],
+                    )
+                    if inline_rows[0].get("Availability"):
+                        logger.info(
+                            "Availability sample: %s",
+                            json.dumps(inline_rows[0]["Availability"][:2], ensure_ascii=False),
+                        )
+                    for idx, row in enumerate(inline_rows):
+                        row["_warehouse_names"] = warehouse_names
+                        if idx in product_codes:
+                            row["_product_code_dom"] = product_codes[idx]
+                    rows.extend(inline_rows)
             except Exception:
                 pass
 

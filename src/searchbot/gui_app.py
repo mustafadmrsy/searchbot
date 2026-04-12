@@ -5,9 +5,10 @@ import json
 import os
 import subprocess
 import sys
-import threading
 import time
+import threading
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from searchbot.core.auth import AuthCache
@@ -17,7 +18,7 @@ from searchbot.core.logging_config import configure_logging
 from searchbot.manager import BotManager
 
 
-DEFAULT_SITES = ["otobalaban", "aksay", "adaoto", "dega", "omuroto"]
+DEFAULT_SITES = ["otobalaban", "aksay", "adaoto", "dega", "martas", "omuroto"]
 
 
 def _query_variants(q: str) -> list[str]:
@@ -41,6 +42,27 @@ def _query_variants(q: str) -> list[str]:
         if vv not in out:
             out.append(vv)
     return out
+
+
+def _query_variants_for_site(site: str, q: str) -> list[str]:
+    qs = _query_variants(q)
+    if not qs:
+        return []
+
+    # Playwright tabanlı sitelerde varyant sayısını azaltıp süreyi düşür.
+    # Genelde en faydalı iki form: raw ve boşluksuz.
+    slow_sites = {"adaoto", "martas", "omuroto", "otobalaban", "dega"}
+    if (site or "").strip().lower() in slow_sites:
+        raw = qs[0]
+        no_space = "".join((q or "").strip().split())
+        out: list[str] = []
+        for v in (raw, no_space):
+            vv = (v or "").strip()
+            if vv and vv not in out:
+                out.append(vv)
+        return out or [raw]
+
+    return qs
 
 
 def _is_zero_stock(v: object) -> bool:
@@ -334,21 +356,25 @@ class App(tk.Tk):
         table_inner = tk.Frame(table_card, bg=self._card)
         table_inner.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
-        cols = ("site", "product_name", "brand", "oem_code", "price", "stock")
+        cols = ("site", "stock_code", "oem_code", "brand", "product_name", "price", "stock", "depolar")
         self.table = ttk.Treeview(table_inner, columns=cols, show="headings", style="SB.Treeview")
         self.table.heading("site", text="Site")
-        self.table.heading("product_name", text="Ürün")
-        self.table.heading("brand", text="Marka")
+        self.table.heading("stock_code", text="Stok Kodu")
         self.table.heading("oem_code", text="OEM")
+        self.table.heading("brand", text="Marka")
+        self.table.heading("product_name", text="Ürün")
         self.table.heading("price", text="Fiyat")
         self.table.heading("stock", text="Stok")
+        self.table.heading("depolar", text="Depolar")
 
         self.table.column("site", width=90, anchor="w")
-        self.table.column("product_name", width=320, anchor="w")
-        self.table.column("brand", width=130, anchor="w")
-        self.table.column("oem_code", width=170, anchor="w")
+        self.table.column("stock_code", width=140, anchor="w")
+        self.table.column("oem_code", width=160, anchor="w")
+        self.table.column("brand", width=120, anchor="w")
+        self.table.column("product_name", width=260, anchor="w")
         self.table.column("price", width=90, anchor="e")
         self.table.column("stock", width=60, anchor="e")
+        self.table.column("depolar", width=220, anchor="w")
 
         yscroll = ttk.Scrollbar(table_inner, orient="vertical", command=self.table.yview)
         self.table.configure(yscrollcommand=yscroll.set)
@@ -512,7 +538,7 @@ class App(tk.Tk):
         if not path:
             return
         try:
-            cols = ["site", "product_name", "brand", "oem_code", "price", "stock"]
+            cols = ["site", "stock_code", "oem_code", "brand", "product_name", "price", "stock", "depolar"]
             with open(path, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.DictWriter(f, fieldnames=cols)
                 w.writeheader()
@@ -558,11 +584,13 @@ class App(tk.Tk):
             hay = " ".join(
                 [
                     str(it.get("site") or ""),
+                    str(it.get("stock_code") or ""),
                     str(it.get("product_name") or ""),
                     str(it.get("brand") or ""),
                     str(it.get("oem_code") or ""),
                     str(it.get("price") or ""),
                     str(it.get("stock") or ""),
+                    str(it.get("depolar") or ""),
                 ]
             ).lower()
             if filt and filt not in hay:
@@ -575,11 +603,13 @@ class App(tk.Tk):
                 tk.END,
                 values=(
                     it.get("site"),
-                    it.get("product_name"),
-                    it.get("brand"),
+                    it.get("stock_code"),
                     it.get("oem_code"),
+                    it.get("brand"),
+                    it.get("product_name"),
                     it.get("price"),
                     it.get("stock"),
+                    it.get("depolar"),
                 ),
             )
             shown += 1
@@ -609,6 +639,10 @@ class App(tk.Tk):
             # - Do not show any Playwright browser windows to the user.
             # - Prefer Playwright flows for sites that otherwise require manual cookie/header injection.
             try:
+                settings.request_delay_seconds = 0
+            except Exception:
+                pass
+            try:
                 settings.otba_use_playwright = True
                 settings.otba_playwright_headless = True
             except Exception:
@@ -628,6 +662,11 @@ class App(tk.Tk):
                 settings.dega_playwright_headless = True
             except Exception:
                 pass
+            try:
+                settings.martas_use_playwright = True
+                settings.martas_playwright_headless = True
+            except Exception:
+                pass
 
             if self._chromium_missing():
                 self.after(
@@ -643,13 +682,72 @@ class App(tk.Tk):
             total_sites = len(sites)
             for i, site in enumerate(sites, start=1):
                 try:
+                    site_t0 = time.monotonic()
                     self.after(0, lambda s=site, i=i, t=total_sites: self.status_var.set(f"Aranıyor... ({i}/{t}) {s}"))
-                    qs = _query_variants(query)
+                    qs = _query_variants_for_site(site, query)
                     merged: list[dict] = []
                     for qv in qs:
+                        q_t0 = time.monotonic()
                         results = mgr.search(site=site, query=qv)
+                        try:
+                            self.after(
+                                0,
+                                lambda s=site, q=qv, dt=(time.monotonic() - q_t0): self.append_log(
+                                    f"{s}: sorgu='{q}' süre={dt:.1f}s"
+                                ),
+                            )
+                        except Exception:
+                            pass
                         for p in results:
                             d = p.model_dump()
+                            depolar_items: list[dict] = []
+                            try:
+                                ws = d.get("warehouse_stock")
+                                if isinstance(ws, list):
+                                    for itx in ws:
+                                        if not isinstance(itx, dict):
+                                            continue
+                                        depolar_items.append(
+                                            {
+                                                "warehouse": itx.get("warehouse") or itx.get("DEPO_ADI") or "N/A",
+                                                "stock": itx.get("stock") or itx.get("STOK") or 0,
+                                            }
+                                        )
+                            except Exception:
+                                depolar_items = []
+
+                            if not depolar_items:
+                                av = d.get("availability")
+                                if isinstance(av, dict):
+                                    for wh, info in av.items():
+                                        stock_val = 0
+                                        if isinstance(info, (int, float)):
+                                            stock_val = int(info)
+                                        elif isinstance(info, dict):
+                                            for kk in ("stock", "miktar", "amount", "qty"):
+                                                if info.get(kk) is None:
+                                                    continue
+                                                try:
+                                                    stock_val = int(info.get(kk))
+                                                    break
+                                                except Exception:
+                                                    continue
+                                        depolar_items.append({"warehouse": str(wh or "N/A"), "stock": stock_val})
+
+                            depolar_str = ", ".join(
+                                [f"{str(x.get('warehouse') or 'N/A')}:{x.get('stock') or 0}" for x in depolar_items[:6]]
+                            )
+                            d = {
+                                "site": d.get("site"),
+                                "stock_code": d.get("stock_code") or d.get("oem_code") or "",
+                                "oem_code": d.get("oem_code") or "",
+                                "brand": d.get("brand") or "",
+                                "product_name": d.get("product_name") or "",
+                                "price": d.get("price"),
+                                "stock": d.get("stock"),
+                                "depolar": depolar_str,
+                                "depolar_items": depolar_items,
+                            }
                             if _is_zero_stock(d.get("stock")):
                                 continue
                             key = (
@@ -663,6 +761,11 @@ class App(tk.Tk):
                             seen.add(key)
                             merged.append(d)
                     all_products.extend(merged)
+                    try:
+                        dt_site = time.monotonic() - site_t0
+                        self.after(0, lambda s=site, n=len(merged), dt=dt_site: self.append_log(f"{s}: bitti ürün={n} süre={dt:.1f}s"))
+                    except Exception:
+                        pass
                     self.after(0, lambda s=site, n=len(merged): self.status_var.set(f"Bitti: {s} ({n})"))
                 except Exception as exc:
                     msg = f"{site}: {exc}"

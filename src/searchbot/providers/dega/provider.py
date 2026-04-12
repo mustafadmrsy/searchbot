@@ -212,6 +212,22 @@ class DegaProvider(Provider):
 
         raise RuntimeError("DEGA Playwright login timed out")
 
+    def _pw_login_with_retries(self, attempts: int = 3) -> str:
+        last_exc: Exception | None = None
+        for i in range(1, max(1, int(attempts)) + 1):
+            try:
+                if i > 1:
+                    logger.warning("DEGA: Playwright login retry %s/%s", i, attempts)
+                return self._pw_ensure_logged_in()
+            except Exception as exc:
+                last_exc = exc
+                try:
+                    self._pw_cleanup()
+                except Exception:
+                    pass
+                time.sleep(1)
+        raise RuntimeError(f"DEGA Playwright login failed after {attempts} attempts: {last_exc}")
+
     def _default_headers(self) -> dict[str, str]:
         ua = (
             settings.dega_user_agent
@@ -417,73 +433,80 @@ class DegaProvider(Provider):
 
     def search(self, query: str) -> list[NormalizedProduct]:
         # Cookie mode kullan - URL parametresi ile stok filtresi (manuRadio=10)
-        cookie = settings.dega_cookie
-        headers = self._headers_with_cookie(cookie)
-        
-        logger.info(f"DEGA: Searching with stock filter (manuRadio=10)...")
-        resp = self.http.get(self._search_url_page(query, 1), headers=headers)
-        if resp.status_code >= 400:
-            raise RuntimeError(f"DEGA productsearch fetch failed: {resp.status_code}")
-        
-        if self._looks_like_login_page(resp.text):
-            # Playwright ile login dene (sadece cookie expire olduysa)
-            if settings.dega_use_playwright:
-                try:
-                    logger.warning("DEGA: Cookie expired, trying Playwright login...")
-                    cookie = self._pw_ensure_logged_in()
-                    headers = self._headers_with_cookie(cookie)
-                    resp = self.http.get(self._search_url_page(query, 1), headers=headers)
-                    if resp.status_code >= 400:
-                        raise RuntimeError(f"DEGA productsearch fetch failed after login: {resp.status_code}")
-                    if self._looks_like_login_page(resp.text):
-                        raise RuntimeError("DEGA auto-login did not establish a valid session")
-                except Exception as exc:
-                    logger.warning("DEGA Playwright login failed; skipping DEGA: %s", exc)
-                    return []
-            else:
-                logger.warning(
-                    "DEGA session is not logged in (got login page). Update DEGA_COOKIE or enable DEGA_USE_PLAYWRIGHT."
-                )
-                return []
-
-        all_rows = list(self._parse_products(resp.text))
-        if not all_rows:
-            logger.warning("DEGA parse returned 0 rows for query '%s' (page 1)", query)
-            return []
-
-        # Try to discover pagination.
-        discovered_pages = self._extract_page_numbers(resp.text)
-        max_pages = max(1, int(settings.dega_max_pages or 1))
-        pages_to_visit = [p for p in discovered_pages if 2 <= p <= max_pages]
-        if not pages_to_visit:
-            # Fallback: attempt sequential pages until empty.
-            pages_to_visit = list(range(2, max_pages + 1))
-
-        for page_no in pages_to_visit:
-            page_resp = self.http.get(self._search_url_page(query, page_no), headers=headers)
-            if page_resp.status_code >= 400:
-                logger.warning("DEGA page %s fetch failed: %s", page_no, page_resp.status_code)
-                break
-            if self._looks_like_login_page(page_resp.text):
-                logger.warning("DEGA page %s looks like login page; cookie may be expired", page_no)
+        try:
+            cookie = settings.dega_cookie
+            headers = self._headers_with_cookie(cookie)
+            
+            logger.info(f"DEGA: Searching with stock filter (manuRadio=10)...")
+            resp = self.http.get(self._search_url_page(query, 1), headers=headers)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"DEGA productsearch fetch failed: {resp.status_code}")
+            
+            if self._looks_like_login_page(resp.text):
+                # Playwright ile login dene (sadece cookie expire olduysa)
                 if settings.dega_use_playwright:
                     try:
-                        cookie = self._pw_ensure_logged_in()
+                        logger.warning("DEGA: Cookie expired, trying Playwright login...")
+                        cookie = self._pw_login_with_retries(attempts=3)
+                        headers = self._headers_with_cookie(cookie)
+                        resp = self.http.get(self._search_url_page(query, 1), headers=headers)
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"DEGA productsearch fetch failed after login: {resp.status_code}")
+                        if self._looks_like_login_page(resp.text):
+                            raise RuntimeError("DEGA auto-login did not establish a valid session")
                     except Exception as exc:
-                        logger.warning("DEGA Playwright re-login failed; stopping DEGA pagination: %s", exc)
-                        break
-                    headers = self._headers_with_cookie(cookie)
-                    page_resp = self.http.get(self._search_url_page(query, page_no), headers=headers)
-                    if self._looks_like_login_page(page_resp.text):
-                        break
+                        logger.warning("DEGA Playwright login failed; skipping DEGA: %s", exc)
+                        return []
                 else:
-                    break
-            page_rows = self._parse_products(page_resp.text)
-            if not page_rows:
-                # If sequential mode, stop early when empty.
-                if not discovered_pages:
-                    break
-                continue
-            all_rows.extend(page_rows)
+                    logger.warning(
+                        "DEGA session is not logged in (got login page). Update DEGA_COOKIE or enable DEGA_USE_PLAYWRIGHT."
+                    )
+                    return []
 
-        return all_rows
+            all_rows = list(self._parse_products(resp.text))
+            if not all_rows:
+                logger.warning("DEGA parse returned 0 rows for query '%s' (page 1)", query)
+                return []
+
+            # Try to discover pagination.
+            discovered_pages = self._extract_page_numbers(resp.text)
+            max_pages = max(1, int(settings.dega_max_pages or 1))
+            pages_to_visit = [p for p in discovered_pages if 2 <= p <= max_pages]
+            if not pages_to_visit:
+                # Fallback: attempt sequential pages until empty.
+                pages_to_visit = list(range(2, max_pages + 1))
+
+            for page_no in pages_to_visit:
+                page_resp = self.http.get(self._search_url_page(query, page_no), headers=headers)
+                if page_resp.status_code >= 400:
+                    logger.warning("DEGA page %s fetch failed: %s", page_no, page_resp.status_code)
+                    break
+                if self._looks_like_login_page(page_resp.text):
+                    logger.warning("DEGA page %s looks like login page; cookie may be expired", page_no)
+                    if settings.dega_use_playwright:
+                        try:
+                            cookie = self._pw_login_with_retries(attempts=3)
+                        except Exception as exc:
+                            logger.warning("DEGA Playwright re-login failed; stopping DEGA pagination: %s", exc)
+                            break
+                        headers = self._headers_with_cookie(cookie)
+                        page_resp = self.http.get(self._search_url_page(query, page_no), headers=headers)
+                        if self._looks_like_login_page(page_resp.text):
+                            break
+                    else:
+                        break
+                page_rows = self._parse_products(page_resp.text)
+                if not page_rows:
+                    # If sequential mode, stop early when empty.
+                    if not discovered_pages:
+                        break
+                    continue
+                all_rows.extend(page_rows)
+
+            return all_rows
+        finally:
+            if settings.dega_use_playwright:
+                try:
+                    self._pw_cleanup()
+                except Exception:
+                    pass

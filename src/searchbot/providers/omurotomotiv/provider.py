@@ -50,6 +50,46 @@ class OmurOtomotivProvider(Provider):
         self._pw_runtime_cookie: str | None = None
         atexit.register(self._pw_cleanup)
 
+    def _pw_ensure_app_page(self) -> None:
+        """Ensure Playwright is on Omur's domain and preferably on the search page.
+
+        Persistent contexts can restore the last opened tab (sometimes an external URL like Google).
+        If we keep using that page, the search UI won't exist and the automation looks broken.
+        """
+        if self._pw_context is None or self._pw_page is None:
+            return
+
+        base = (self._base or "").rstrip("/")
+        if not base:
+            return
+
+        try:
+            for p in list(getattr(self._pw_context, "pages", []) or []):
+                try:
+                    u = str(getattr(p, "url", "") or "")
+                except Exception:
+                    u = ""
+                if u.startswith(base):
+                    self._pw_page = p
+                    break
+        except Exception:
+            pass
+
+        page = self._pw_page
+        try:
+            cur = str(getattr(page, "url", "") or "")
+        except Exception:
+            cur = ""
+
+        if cur and not cur.startswith(base):
+            try:
+                page.goto(f"{base}/web/b2b/search", wait_until="domcontentloaded")
+            except Exception:
+                try:
+                    page.goto(f"{base}/web/b2b/search")
+                except Exception:
+                    pass
+
     def _pw_attach_listeners(self) -> None:
         if self._pw_listeners_attached:
             return
@@ -201,6 +241,11 @@ class OmurOtomotivProvider(Provider):
             self._pw_login_and_get_cookie()
         if self._pw_page is None:
             raise RuntimeError("OMUR Playwright page missing")
+
+        try:
+            self._pw_ensure_app_page()
+        except Exception:
+            pass
 
         page = self._pw_page
         try:
@@ -711,6 +756,11 @@ class OmurOtomotivProvider(Provider):
         """
         if self._pw_page is None or self._pw_context is None:
             self._pw_login_and_get_cookie()
+
+        try:
+            self._pw_ensure_app_page()
+        except Exception:
+            pass
 
         page = self._pw_page
 
