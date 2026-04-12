@@ -55,11 +55,6 @@
 
  Tüm olası ayarlar `src/searchbot/core/config.py` içindedir. İhtiyacınız olan site(ler)e göre ilgili alanları doldurmanız yeterlidir.
 
- Güvenlik:
-
- - `.env` hassas bilgi içerir; repoya eklemeyin.
- - Üretilen `results_*.json` dosyaları da genelde commitlenmemelidir.
-
  ## Kullanım (CLI)
 
  Kurulumdan sonra:
