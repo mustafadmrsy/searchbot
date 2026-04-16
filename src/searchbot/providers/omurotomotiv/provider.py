@@ -369,7 +369,7 @@ class OmurOtomotivProvider(Provider):
                   el.dispatchEvent(new Event('input', { bubbles: true }));
                   el.dispatchEvent(new Event('change', { bubbles: true }));
                 }""",
-                input_sel,
+                "textarea#searchInput, input#searchInput, textarea[name='searchInput'], input[name='searchInput'], textarea[placeholder*='Ara'], input[placeholder*='Ara']",
             )
         except Exception:
             pass
@@ -776,27 +776,71 @@ class OmurOtomotivProvider(Provider):
         except Exception:
             pass
 
-        # Best-effort to locate a search input.
-        input_sel = None
-        for sel in (
-            "div.search-container textarea#searchInput",
-            "div.search-container textarea.productSearch",
-            "textarea#searchInput.productSearch",
-            "textarea#searchInput",
-            "input#searchInput",
-            "textarea[name='searchInput']",
-            "input[name='searchInput']",
-            "textarea[placeholder*='Ara']",
-            "input[placeholder*='Ara']",
-        ):
+        # Some persistent sessions restore a random internal view; force search route if needed.
+        try:
+            url_now = str(page.url or "")
+        except Exception:
+            url_now = ""
+        try:
+            if url_now and ("/web/b2b/search" not in url_now.lower()):
+                page.goto(f"{self._base}/web/b2b/search", wait_until="domcontentloaded")
+        except Exception:
+            pass
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=8000)
+        except Exception:
+            pass
+
+        def _pick_search_locator() -> Any | None:
+            selectors = (
+                "div.search-container textarea#searchInput",
+                "div.search-container textarea.productSearch",
+                "textarea#searchInput.productSearch",
+                "textarea#searchInput",
+                "input#searchInput",
+                "textarea[name='searchInput']",
+                "input[name='searchInput']",
+                "textarea[placeholder*='Ara']",
+                "input[placeholder*='Ara']",
+                "textarea[placeholder*='ara']",
+                "input[placeholder*='ara']",
+                "textarea[id*='search']",
+                "input[id*='search']",
+                "textarea[name*='search']",
+                "input[name*='search']",
+            )
+
+            # Try main page.
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel)
+                    if loc.count() > 0:
+                        return loc.first
+                except Exception:
+                    continue
+
+            # Try frames (some SPAs embed search in an iframe).
             try:
-                if page.locator(sel).count() > 0:
-                    input_sel = sel
-                    break
+                frames = list(getattr(page, "frames", []) or [])
             except Exception:
-                continue
-        if not input_sel:
-            raise RuntimeError("OMUR Playwright: could not find search input on the page")
+                frames = []
+            for fr in frames:
+                for sel in selectors:
+                    try:
+                        loc = fr.locator(sel)
+                        if loc.count() > 0:
+                            return loc.first
+                    except Exception:
+                        continue
+            return None
+
+        inp = _pick_search_locator()
+        if inp is None:
+            try:
+                cur2 = str(page.url or "")
+            except Exception:
+                cur2 = ""
+            raise RuntimeError(f"OMUR Playwright: could not find search input on the page (url={cur2})")
 
         # Trigger the API call and capture response.
         def _is_product_search(r: Any) -> bool:
@@ -805,7 +849,6 @@ class OmurOtomotivProvider(Provider):
             except Exception:
                 return False
 
-        inp = page.locator(input_sel).first
         try:
             inp.click(timeout=1500)
         except Exception:
@@ -815,7 +858,7 @@ class OmurOtomotivProvider(Provider):
             inp.type(query, delay=30)
         except Exception:
             try:
-                page.click(input_sel)
+                inp.click(timeout=1500)
                 page.keyboard.press("Control+A")
                 page.keyboard.type(query)
             except Exception as exc:
@@ -1489,8 +1532,24 @@ class OmurOtomotivProvider(Provider):
                 brand = it.get("Brand")
                 oem = it.get("OemNr") or it.get("OemCode") or it.get("OEM")
                 
-                # Stok kodu - SupplierNr kullan
-                stock_code = it.get("SupplierNr", "")
+                # Stok kodu - bazı sonuçlarda SupplierNr boş geliyor, fallback kullan
+                stock_code = (it.get("SupplierNr") or "").strip()
+                if not stock_code:
+                    for k in ("_product_code_dom", "ProductCode", "StockCode", "Code", "StokKodu"):
+                        v = it.get(k)
+                        if isinstance(v, str) and v.strip():
+                            stock_code = v.strip()
+                            break
+                        if v is not None:
+                            try:
+                                sv = str(v).strip()
+                                if sv:
+                                    stock_code = sv
+                                    break
+                            except Exception:
+                                pass
+                if not stock_code:
+                    stock_code = str(oem or "").strip()
 
                 # Fiyatlar
                 list_price = self._to_decimal(it.get("ListPrice"))

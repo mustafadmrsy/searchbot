@@ -6,7 +6,7 @@ import threading
 import time
 import uuid
 import webbrowser
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,15 +29,19 @@ def _expand_sites(raw_sites: list[str]) -> list[str]:
         if not key:
             continue
         if key.lower() == "all":
-            classes = set(PROVIDERS.values())
-            for cls in sorted(classes, key=lambda c: str(getattr(c, "site", ""))):
-                site_key = str(getattr(cls, "site", "")).strip()
-                if not site_key:
-                    continue
-                if site_key.lower() == "dega":
-                    continue
-                expanded.append(site_key)
-            continue
+            expanded = [
+                "aksay",
+                "omuroto",
+                "otobalaban",
+                "martas",
+                "onlineparca",
+                "hasimbalaban",
+                "npeko",
+                "otoismail",
+                "dinamikoto",
+                "dega",
+            ]
+            break
         expanded.append(key)
 
     seen: set[str] = set()
@@ -75,6 +79,8 @@ class Job:
     page_size: int
     created_ts: float = field(default_factory=lambda: time.time())
     done: bool = False
+    cancelled: bool = False
+    first_page_ready: bool = False
     results: list[dict[str, Any]] = field(default_factory=list)
     seen: set[tuple[str, str, str, str, str]] = field(default_factory=set)
     sites_status: dict[str, SiteStatus] = field(default_factory=dict)
@@ -165,6 +171,8 @@ def _append_results(job: Job, site: str, results: list[dict[str, Any]]) -> int:
         return 0
     added = 0
     with job.lock:
+        if job.cancelled:
+            return 0
         for it in results:
             if not isinstance(it, dict):
                 continue
@@ -175,6 +183,8 @@ def _append_results(job: Job, site: str, results: list[dict[str, Any]]) -> int:
             job.seen.add(key)
             job.results.append(it2)
             added += 1
+        if not job.first_page_ready and len(job.results) >= int(job.page_size or 50):
+            job.first_page_ready = True
     return added
 
 
@@ -210,6 +220,13 @@ def _run_job(job: Job, playwright_workers: int, max_workers: int) -> None:
 
     for s in job.sites:
         _mark(s, state="pending", dt_seconds=None, products=0, error=None)
+
+    def _is_cancelled() -> bool:
+        try:
+            with job.lock:
+                return bool(job.cancelled)
+        except Exception:
+            return True
 
     def _aksay_fast_then_full() -> tuple[str, float, list[dict], str | None]:
         # Phase 1: fetch only page-1 and emit immediately for fast TTFB.
@@ -250,9 +267,13 @@ def _run_job(job: Job, playwright_workers: int, max_workers: int) -> None:
             except Exception:
                 pass
 
-    with ThreadPoolExecutor(max_workers=http_workers) as ex_http, ProcessPoolExecutor(
+    with ThreadPoolExecutor(max_workers=http_workers) as ex_http, ThreadPoolExecutor(
         max_workers=playwright_workers
     ) as ex_pw:
+        if _is_cancelled():
+            with job.lock:
+                job.done = True
+            return
         for site in http_list:
             _mark(site, state="running")
             if (site or "").strip().lower() == "aksay":
@@ -264,12 +285,17 @@ def _run_job(job: Job, playwright_workers: int, max_workers: int) -> None:
             futures[ex_pw.submit(_run_site_worker, site, job.query, True)] = site
 
         for fut in as_completed(futures):
+            if _is_cancelled():
+                break
             site = futures.get(fut) or "<unknown>"
             try:
                 site2, dt, results, err = fut.result()
             except Exception as exc:
                 _mark(site, state="error", dt_seconds=0.0, products=0, error=str(exc))
                 continue
+
+            if _is_cancelled():
+                break
 
             if err:
                 _mark(site2, state="error", dt_seconds=float(dt), products=0, error=str(err))
@@ -339,8 +365,54 @@ def ui_panel_shell() -> str:
     html, body { height: 100%; }
     body { margin: 0; background: #fff; }
     .shell-root { height: 100%; display: flex; flex-direction: column; }
-    .shell-fill { flex: 1; background: #fff; }
+    .shell-fill { flex: 1; min-height: 0; background: #fff; }
     a { pointer-events: none; }
+
+    .shell-results { height: 100%; min-height: 0; display: flex; flex-direction: column; }
+    .results-toolbar { display:flex; justify-content: space-between; align-items:center; padding: 6px 8px; background: #e5e5e5; border-bottom: 1px solid #bcbcbc; }
+    .results-left { display:flex; align-items:center; gap: 8px; min-width: 0; }
+    .results-right { display:flex; align-items:center; gap: 6px; }
+    .job-state { font-size: 12px; color: #333; }
+    .pager-btn { font-size: 12px; padding: 2px 8px; border: 1px solid #8b8b8b; background: #f6f6f6; cursor: pointer; }
+    .pager-btn:disabled { opacity: 0.6; cursor: default; }
+    .page-label { display:inline-block; min-width: 24px; text-align:center; font-size: 12px; }
+
+    .site-tabs { display:flex; align-items:center; gap: 6px; flex-wrap: wrap; }
+    .site-tab { font-size: 12px; padding: 2px 10px; border: 1px solid #8b8b8b; background: linear-gradient(#ffffff, #eaeaea); cursor: pointer; user-select:none; border-radius: 3px; }
+    .site-tab:hover { background: linear-gradient(#ffffff, #e0e0e0); }
+    .site-tab.active { background: linear-gradient(#eaf2ff, #cfe0ff); border-color: #5d86cf; }
+
+    .th-wrap { display:flex; align-items:center; gap: 6px; min-width: 0; }
+    .th-ico { width: 12px; height: 12px; flex: 0 0 12px; opacity: 0.85; }
+    .th-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+
+    .row-detail td { background: #f8f8f8; border-top: 1px solid #d8d8d8; }
+    .detail-box { padding: 8px 10px; font-size: 12px; color: #222; }
+    .detail-box .wh { display:inline-block; margin-right: 12px; white-space: nowrap; }
+
+    .results-table-wrap { flex: 1; min-height: 0; overflow: auto; background: #fff; }
+    table.results-table { width: 100%; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
+    .results-table thead th { position: sticky; top: 0; z-index: 2; background: linear-gradient(#f4f4f4, #d9d9d9); border-bottom: 1px solid #a9a9a9; border-right: 1px solid #c0c0c0; padding: 4px 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .results-table tbody td { border-bottom: 1px solid #e1e1e1; border-right: 1px solid #ededed; padding: 2px 6px; vertical-align: middle; overflow: hidden; text-overflow: ellipsis; height: 22px; }
+    .results-table tbody tr:nth-child(even) td { background: #fafafa; }
+    .results-table td.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .results-table td.code, .results-table td.ref { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; color: #1f1f1f; font-family: Consolas, "Courier New", monospace; }
+    .results-table td.code, .results-table td.ref { user-select: text; }
+    .results-table td.site { white-space: nowrap; color: #555; }
+    .results-table td.num, .results-table th.num { text-align: right; white-space: nowrap; }
+    .results-table td.wh, .results-table th.wh { text-align: center; width: 52px; }
+    .results-table .ok { display:inline-block; min-width: 18px; padding: 1px 4px; border-radius: 3px; background: #2e8b57; color: #fff; font-weight: 700; }
+    .results-table .no { display:inline-block; width: 18px; color: #c40000; font-weight: 700; }
+
+    .options-tabs-wrapper { display:flex; justify-content:flex-end; align-items:center; gap: 6px; padding: 6px 8px; background: #f1f1f1; border-bottom: 1px solid #bcbcbc; }
+    .options-tabs-wrapper .campaingButton { height: 22px; border: 0; color: #fff; font-size: 12px; cursor: pointer; padding: 0 10px; border-radius: 2px; }
+    .options-tabs-wrapper .stockOptionsBtn { height: 22px; display:flex; align-items:center; gap: 6px; padding: 0 8px; font-size: 12px; border-radius: 2px; cursor: pointer; user-select:none; }
+    .options-tabs-wrapper .stockOptionsBtn input { margin: 0; }
+    .options-tabs-wrapper .changeViewButton { height: 22px; display:flex; align-items:center; gap: 6px; padding: 0 10px; font-size: 12px; border: 1px solid #5c5a5a; background: #e0e0e0; color: #5c5a5a; border-radius: 2px; user-select:none; }
+
+    .site-status { font-size: 11px; color: #444; max-width: 70vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .site-status b { color: #000; }
+    .site-status .err { color: #b00000; }
 
     /* --- Compact header like original desktop panel --- */
     .navbar00 { background: linear-gradient(#ece9d8, #c4c1b4); border-bottom: 1px solid #999; }
@@ -646,7 +718,7 @@ def ui_panel_shell() -> str:
               <div class=\"filter-input-wrapper\">
                 <img src=\"assets/icon/SearchParts.png\" class=\"filter-icon\" style=\"margin-right:-2px;\" onerror=\"this.style.display='none'\">
                 <div class=\"filter-box\">
-                  <input type=\"text\" autocomplete=\"off\" class=\"form-control filter-input\" style=\"margin-right:2px;border-radius:0!important;\" placeholder=\"Parça yazınız...\">
+                  <input type=\"text\" id=\"q\" autocomplete=\"off\" class=\"form-control filter-input\" style=\"margin-right:2px;border-radius:0!important;\" placeholder=\"Parça yazınız...\">
                   <img src=\"assets/icon/SearchBarDropClear.png\" class=\"dropClear\" onerror=\"this.style.display='none'\">
                   <img src=\"assets/icon/SearchBarDropOpen.png\" class=\"dropDown\" onerror=\"this.style.display='none'\">
                 </div>
@@ -684,18 +756,464 @@ def ui_panel_shell() -> str:
           <button class=\"tab\">Aldıklarım <span>(467)</span></button>
         </div>
         <div class=\"options-tabs-wrapper d-none d-md-flex justify-content-end\">
-          <button class=\"campaingButton\" style=\"width:95px;background-color:rgba(137,185,57,.7);\"><span>Fırsat Depo</span></button>
-          <button class=\"campaingButton\" style=\"width:95px;background-color:rgba(22,112,190,.7);\"><span>Açık Depo</span></button>
-          <div class=\"stockOptionsBtn\" style=\"background-color:#e0e0e0;border:1px solid #5c5a5a;color:#5c5a5a;max-width:115px;min-width:70px;\"><p class=\"text-center\">T. Puan: 1.774.115</p></div>
+          <button id="btnFirsat" class=\"campaingButton\" style=\"width:95px;background-color:rgba(137,185,57,.7);\"><span>Fırsat Depo</span></button>
+          <button id="btnAcik" class=\"campaingButton\" style=\"width:95px;background-color:rgba(22,112,190,.7);\"><span>Açık Depo</span></button>
+          <div class=\"stockOptionsBtn\" style=\"background-color:#e0e0e0;border:1px solid #5c5a5a;color:#5c5a5a;max-width:160px;min-width:120px;\"><p id="totalPoints" class=\"text-center\" style=\"margin:0;\">T. Puan: 0</p></div>
           <div class=\"changeViewButton\" style=\"float:right;margin-right:5px;\"><img alt=\"\" style=\"width:16px;position:absolute;left:5px;top:3px;\" src=\"assets/icon/table.ico\"><span>Tablo Görünümü</span></div>
-          <div class=\"stockOptionsBtn\" style=\"background-color:#e0e0e0;border:1px solid #5c5a5a;color:#5c5a5a;\"><input type=\"radio\" checked style=\"float:left;\"><p style=\"margin:0 0 0 17px;padding:0;\">Tüm Ürünler</p></div>
-          <div class=\"stockOptionsBtn\" style=\"color:#20730d;border:1px solid #20730d;background-color:rgba(74,187,29,.75);\"><input type=\"radio\" style=\"float:left;\"><p style=\"margin-left:17px;padding:0;\">Stokta Olanlar</p></div>
+          <label class=\"stockOptionsBtn\" style=\"background-color:#e0e0e0;border:1px solid #5c5a5a;color:#5c5a5a;\"><input id="radAll" type=\"radio\" name=\"stockMode\" checked style=\"float:left;\"><p style=\"margin:0 0 0 17px;padding:0;\">Tüm Ürünler</p></label>
+          <label class=\"stockOptionsBtn\" style=\"color:#20730d;border:1px solid #20730d;background-color:rgba(74,187,29,.75);\"><input id="radInStock" type=\"radio\" name=\"stockMode\" style=\"float:left;\"><p style=\"margin-left:17px;padding:0;\">Stokta Olanlar</p></label>
         </div>
       </div>
     </section>
 
-    <div class=\"shell-fill\"></div>
+    <div class=\"shell-fill\">
+      <div class=\"shell-results\">
+        <div class=\"results-toolbar\">
+          <div class=\"results-left\">
+            <span id=\"jobState\" class=\"job-state\">Hazır</span>
+            <span id=\"siteStatus\" class=\"site-status\"></span>
+          </div>
+          <div class=\"results-right\">
+            <button id=\"prevPage\" class=\"pager-btn\" type=\"button\">Önceki</button>
+            <span id=\"pageLabel\" class=\"page-label\">1</span>
+            <button id=\"nextPage\" class=\"pager-btn\" type=\"button\">Sonraki</button>
+          </div>
+        </div>
+        <div class=\"results-table-wrap\">
+          <table class="results-table" cellspacing="0" cellpadding="0">
+            <colgroup>
+              <col style="width:110px">
+              <col style="width:110px">
+              <col style="width:110px">
+              <col style="width:420px">
+              <col style="width:70px">
+              <col style="width:100px">
+              <col style="width:110px">
+              <col style="width:120px">
+              <col style="width:120px">
+              <col style="width:110px">
+              <col style="width:90px">
+              <col style="width:80px">
+            </colgroup>
+            <thead>
+              <tr>
+                <th colspan="12" style="padding:4px 6px;">
+                  <div class="site-tabs">
+                    <span class="site-tab active" data-site="">Tümü</span>
+                    <span class="site-tab" data-site="aksay">aksay</span>
+                    <span class="site-tab" data-site="martas">martas</span>
+                    <span class="site-tab" data-site="omuroto">omuroto</span>
+                    <span class="site-tab" data-site="onlineparca">onlineparca</span>
+                    <span class="site-tab" data-site="otobalaban">otobalaban</span>
+                  </div>
+                </th>
+              </tr>
+              <tr>
+                <th>
+                  <div class="th-wrap">
+                    <svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16"/><path d="M4 12h10"/><path d="M4 17h16"/></svg>
+                    <span class="th-txt">Stok Kodu</span>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-wrap">
+                    <svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3h7v7"/><path d="M10 14L21 3"/><path d="M5 7v14h14"/></svg>
+                    <span class="th-txt">Ref. No</span>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-wrap">
+                    <svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg>
+                    <span class="th-txt">Marka</span>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-wrap">
+                    <svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+                    <span class="th-txt">Ürün Adı</span>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-wrap">
+                    <svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18"/><path d="M12 3v18"/></svg>
+                    <span class="th-txt">Br.</span>
+                  </div>
+                </th>
+                <th>
+                  <div class="th-wrap">
+                    <svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 0 20"/><path d="M12 2a15.3 15.3 0 0 0 0 20"/></svg>
+                    <span class="th-txt">Site</span>
+                  </div>
+                </th>
+                <th class="num"><div class="th-wrap" style="justify-content:flex-end;"><svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1v22"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7H15a3.5 3.5 0 0 1 0 7H6"/></svg><span class="th-txt">Liste Fiyatı</span></div></th>
+                <th class="num"><div class="th-wrap" style="justify-content:flex-end;"><svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3h18v4H3z"/><path d="M7 7v14"/><path d="M17 7v14"/><path d="M3 17h18"/></svg><span class="th-txt">KDV'siz</span></div></th>
+                <th class="num"><div class="th-wrap" style="justify-content:flex-end;"><svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1v22"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7H15a3.5 3.5 0 0 1 0 7H6"/></svg><span class="th-txt">KDV'li</span></div></th>
+                <th class="num"><div class="th-wrap" style="justify-content:flex-end;"><svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg><span class="th-txt">Maliyet</span></div></th>
+                <th class="num"><div class="th-wrap" style="justify-content:flex-end;"><svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 5L5 19"/><path d="M6.5 6.5h.01"/><path d="M17.5 17.5h.01"/></svg><span class="th-txt">İsk%</span></div></th>
+                <th><div class="th-wrap"><svg class="th-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1v22"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7H15a3.5 3.5 0 0 1 0 7H6"/></svg><span class="th-txt">Dvz</span></div></th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   </div>
+
+  <script>
+    (function() {
+      const qEl = document.getElementById('q');
+      const rowsEl = document.getElementById('rows');
+      const jobStateEl = document.getElementById('jobState');
+      const siteStatusEl = document.getElementById('siteStatus');
+      const prevBtn = document.getElementById('prevPage');
+      const nextBtn = document.getElementById('nextPage');
+      const pageLabel = document.getElementById('pageLabel');
+      const siteTabs = Array.from(document.querySelectorAll('.site-tab'));
+      const btnFirsat = document.getElementById('btnFirsat');
+      const btnAcik = document.getElementById('btnAcik');
+      const radAll = document.getElementById('radAll');
+      const radInStock = document.getElementById('radInStock');
+      const totalPointsEl = document.getElementById('totalPoints');
+
+      let jobId = null;
+      let pollTimer = null;
+      let page = 1;
+      const pageSize = 50;
+      let selectedSite = '';
+      let warehouseFilter = '';
+      let inStockOnly = false;
+      const openDetailKeys = new Set();
+
+      const detailKeyOf = (it) => {
+        return String(it.site || '') + '|' + String(it.stock_code || '') + '|' + String(it.oem_code || '') + '|' + String(it.product_name || '');
+      };
+
+      const renderDetailRow = (afterTr, it, key) => {
+        if (!afterTr || !afterTr.parentElement) return;
+        const ws = Array.isArray(it.warehouse_stock) ? it.warehouse_stock : [];
+        const parts = [];
+        for (const x of ws) {
+          if (!x) continue;
+          const wname = String(x.warehouse || '').trim();
+          const st = (x.stock !== undefined && x.stock !== null) ? String(x.stock) : '';
+          if (!wname) continue;
+          parts.push('<span class="wh"><b>' + wname + '</b>: ' + st + '</span>');
+        }
+        const html = parts.length ? parts.join('') : '<span>Depo bilgisi yok</span>';
+
+        const dtr = document.createElement('tr');
+        dtr.className = 'row-detail';
+        dtr.setAttribute('data-parent', key);
+        const dtd = document.createElement('td');
+        dtd.colSpan = 12;
+        const box = document.createElement('div');
+        box.className = 'detail-box';
+        box.innerHTML = html;
+        dtd.appendChild(box);
+        dtr.appendChild(dtd);
+
+        afterTr.insertAdjacentElement('afterend', dtr);
+      };
+
+      const fmt = (v) => {
+        if (v === null || v === undefined) return '';
+        if (typeof v === 'number') return String(v);
+        return String(v);
+      };
+
+      const fmtPrice = (v) => {
+        if (v === null || v === undefined || v === '') return '';
+        const s = String(v);
+        return s;
+      };
+
+      const setState = (text) => {
+        if (jobStateEl) jobStateEl.textContent = text;
+      };
+
+      const renderRows = (items) => {
+        const frag = document.createDocumentFragment();
+        const openKeysToRestore = new Set(openDetailKeys);
+        const restoreQueue = [];
+        for (const it of (items || [])) {
+          const tr = document.createElement('tr');
+          const td = (txt, cls) => {
+            const el = document.createElement('td');
+            if (cls) el.className = cls;
+            el.textContent = txt;
+            return el;
+          };
+
+          const tdHtml = (html, cls) => {
+            const el = document.createElement('td');
+            if (cls) el.className = cls;
+            el.innerHTML = html;
+            return el;
+          };
+
+          const copyToClipboard = async (text) => {
+            const t = (text || '').toString();
+            if (!t) return;
+            try {
+              await navigator.clipboard.writeText(t);
+              if (jobStateEl) jobStateEl.textContent = `Kopyalandı: ${t}`;
+              setTimeout(() => { try { if (jobStateEl && jobId) {} } catch(e){} }, 300);
+            } catch (e) {}
+          };
+
+          const stockTd = td(fmt(it.stock_code || ''), 'code');
+          stockTd.style.cursor = 'copy';
+          stockTd.title = 'Tıkla kopyala';
+          stockTd.addEventListener('click', (ev) => { ev.stopPropagation(); copyToClipboard(it.stock_code || ''); });
+          tr.appendChild(stockTd);
+
+          const refTd = td(fmt(it.oem_code || ''), 'ref');
+          refTd.style.cursor = 'copy';
+          refTd.title = 'Tıkla kopyala';
+          refTd.addEventListener('click', (ev) => { ev.stopPropagation(); copyToClipboard(it.oem_code || ''); });
+          tr.appendChild(refTd);
+          tr.appendChild(td(fmt(it.brand || ''), ''));
+          tr.appendChild(td(fmt(it.product_name || ''), 'name'));
+          tr.appendChild(td(fmt(it.unit || ''), ''));
+          tr.appendChild(td(fmt(it.site || ''), 'site'));
+
+          const pList = (it.list_price !== undefined && it.list_price !== null) ? it.list_price : '';
+          const pNoVat = (it.net_price_without_vat !== undefined && it.net_price_without_vat !== null && String(it.net_price_without_vat) !== '')
+            ? it.net_price_without_vat
+            : (it.price !== undefined && it.price !== null ? it.price : '');
+          const pWithVat = (it.net_price_with_vat !== undefined && it.net_price_with_vat !== null && String(it.net_price_with_vat) !== '')
+            ? it.net_price_with_vat
+            : ((it.vat_included_price !== undefined && it.vat_included_price !== null) ? it.vat_included_price : '');
+          const pCost = (it.cost !== undefined && it.cost !== null) ? it.cost : '';
+          const pDisc = (it.discount_rate !== undefined && it.discount_rate !== null) ? it.discount_rate : '';
+          const pCur = (it.currency !== undefined && it.currency !== null) ? it.currency : '';
+
+          tr.appendChild(td(fmtPrice(pList), 'num'));
+          // AkSay sometimes provides multi-currency equivalents; render as multi-line if present.
+          let noVatCell = '';
+          const fx = it.fx_prices;
+          if (fx && typeof fx === 'object') {
+            const lines = [];
+            lines.push(`<div>${fmtPrice(pNoVat)}</div>`);
+            if (fx.EUR !== undefined && fx.EUR !== null && String(fx.EUR) !== '') lines.push(`<div style="font-size:11px;color:#666;">${fmtPrice(fx.EUR)} EUR</div>`);
+            if (fx.USD !== undefined && fx.USD !== null && String(fx.USD) !== '') lines.push(`<div style="font-size:11px;color:#666;">${fmtPrice(fx.USD)} USD</div>`);
+            noVatCell = lines.join('');
+          }
+          if (noVatCell) {
+            tr.appendChild(tdHtml(noVatCell, 'num'));
+          } else {
+            tr.appendChild(td(fmtPrice(pNoVat), 'num'));
+          }
+          tr.appendChild(td(fmtPrice(pWithVat), 'num'));
+          tr.appendChild(td(fmtPrice(pCost), 'num'));
+          tr.appendChild(td(fmt(pDisc), 'num'));
+          tr.appendChild(td(fmt(pCur), ''));
+
+          const key = detailKeyOf(it);
+          tr.dataset.key = key;
+          tr.style.cursor = 'pointer';
+          tr.addEventListener('click', () => {
+            if (!rowsEl) return;
+            const existing = rowsEl.querySelector('tr.row-detail[data-parent="' + CSS.escape(key) + '"]');
+            if (existing) {
+              existing.remove();
+              openDetailKeys.delete(key);
+              return;
+            }
+            openDetailKeys.add(key);
+            renderDetailRow(tr, it, key);
+          });
+          frag.appendChild(tr);
+
+          if (openKeysToRestore.has(key)) {
+            restoreQueue.push({ tr, it, key });
+          }
+        }
+        rowsEl.innerHTML = '';
+        rowsEl.appendChild(frag);
+
+        // Restore open detail rows after re-render (polling / pagination / filtering).
+        for (const x of restoreQueue) {
+          const stillOpen = openDetailKeys.has(x.key);
+          if (!stillOpen) continue;
+          const exists = rowsEl.querySelector('tr.row-detail[data-parent="' + CSS.escape(x.key) + '"]');
+          if (exists) continue;
+          renderDetailRow(x.tr, x.it, x.key);
+        }
+      };
+
+      const fetchResults = async () => {
+        if (!jobId) return;
+        const siteQ = selectedSite ? `&site=${encodeURIComponent(selectedSite)}` : '';
+        const stockQ = inStockOnly ? `&in_stock=1` : '';
+        const whQ = warehouseFilter ? `&warehouse=${encodeURIComponent(warehouseFilter)}` : '';
+        const url = `/api/jobs/${jobId}/results?page=${page}&page_size=${pageSize}${siteQ}${stockQ}${whQ}`;
+        const r = await fetch(url, { method: 'GET' });
+        if (!r.ok) return;
+        const data = await r.json();
+        renderRows(data.items || []);
+        if (nextBtn) nextBtn.disabled = !data.has_more;
+        if (prevBtn) prevBtn.disabled = page <= 1;
+      };
+
+      const fetchStatus = async () => {
+        if (!jobId) return;
+        const r = await fetch(`/api/jobs/${jobId}/status`, { method: 'GET' });
+        if (!r.ok) return;
+        const st = await r.json();
+        const total = Number(st.total_results || 0);
+        if (totalPointsEl) totalPointsEl.textContent = `T. Puan: ${total.toLocaleString('tr-TR')}`;
+        if (st.done) {
+          setState(`Tamamlandı (${total})`);
+        } else {
+          setState(`Yükleniyor... (${total})`);
+        }
+
+        if (siteStatusEl) {
+          const ss = Array.isArray(st.sites_status) ? st.sites_status : [];
+          const parts = [];
+          for (const x of ss) {
+            if (!x || !x.site) continue;
+            const state = x.state || '';
+            const err = x.error || '';
+            if (err) {
+              parts.push(`<b>${String(x.site)}</b>: <span class="err">${String(err).slice(0, 60)}</span>`);
+            } else {
+              parts.push(`<b>${String(x.site)}</b>: ${String(state)}`);
+            }
+          }
+          siteStatusEl.innerHTML = parts.join(' | ');
+        }
+      };
+
+      const startSearch = async () => {
+        const q = (qEl && qEl.value) ? qEl.value.trim() : '';
+        if (!q) return;
+        const prevJobId = jobId;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        if (prevJobId) {
+          try {
+            await fetch(`/api/jobs/${prevJobId}/cancel`, { method: 'POST' });
+          } catch (e) {}
+        }
+        jobId = null;
+        page = 1;
+        selectedSite = '';
+        warehouseFilter = '';
+        inStockOnly = false;
+        openDetailKeys.clear();
+        try {
+          for (const el of (siteTabs || [])) {
+            el.classList.toggle('active', (el.getAttribute('data-site') || '') === '');
+          }
+        } catch (e) {}
+        if (pageLabel) pageLabel.textContent = String(page);
+        rowsEl.innerHTML = '';
+        setState('Başlatılıyor...');
+
+        const r = await fetch('/api/search', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ query: q, sites: ['all'], page_size: pageSize })
+        });
+        if (!r.ok) {
+          setState('Hata');
+          return;
+        }
+        const data = await r.json();
+        jobId = data.job_id;
+        setState('Yükleniyor... (0)');
+
+        await fetchResults();
+        await fetchStatus();
+        pollTimer = setInterval(async () => {
+          try {
+            await fetchResults();
+            await fetchStatus();
+          } catch (e) {}
+        }, 700);
+      };
+
+      if (qEl) {
+        qEl.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            startSearch();
+          }
+        });
+      }
+
+      if (prevBtn) {
+        prevBtn.addEventListener('click', async () => {
+          if (page <= 1) return;
+          page -= 1;
+          if (pageLabel) pageLabel.textContent = String(page);
+          await fetchResults();
+        });
+      }
+
+      if (nextBtn) {
+        nextBtn.addEventListener('click', async () => {
+          page += 1;
+          if (pageLabel) pageLabel.textContent = String(page);
+          await fetchResults();
+        });
+      }
+
+      for (const el of (siteTabs || [])) {
+        el.addEventListener('click', async () => {
+          selectedSite = (el.getAttribute('data-site') || '').trim();
+          page = 1;
+          openDetailKeys.clear();
+          if (pageLabel) pageLabel.textContent = String(page);
+          try {
+            for (const x of (siteTabs || [])) {
+              x.classList.toggle('active', x === el);
+            }
+          } catch (e) {}
+          await fetchResults();
+        });
+      }
+
+      const applyFilters = async () => {
+        page = 1;
+        openDetailKeys.clear();
+        if (pageLabel) pageLabel.textContent = String(page);
+        await fetchResults();
+      };
+
+      if (btnFirsat) {
+        btnFirsat.addEventListener('click', async () => {
+          warehouseFilter = (warehouseFilter === 'firsat') ? '' : 'firsat';
+          await applyFilters();
+        });
+      }
+      if (btnAcik) {
+        btnAcik.addEventListener('click', async () => {
+          warehouseFilter = (warehouseFilter === 'acik') ? '' : 'acik';
+          await applyFilters();
+        });
+      }
+      if (radAll) {
+        radAll.addEventListener('change', async () => {
+          if (!radAll.checked) return;
+          inStockOnly = false;
+          await applyFilters();
+        });
+      }
+      if (radInStock) {
+        radInStock.addEventListener('change', async () => {
+          if (!radInStock.checked) return;
+          inStockOnly = true;
+          await applyFilters();
+        });
+      }
+    })();
+  </script>
 </body>
 </html>"""
 
@@ -762,7 +1280,9 @@ def ui_files(path: str) -> Response:
     # This keeps panel-shell clean while preventing missing icons when the extracted build
     # doesn't include assets/ or media/ folders.
     req_path_l = req_path.lower()
-    if _UI_REMOTE_ENABLED and req_path_l.startswith(("assets/", "media/")):
+    ext_missing = Path(req_path).suffix.lower()
+    is_font = ext_missing in {".ttf", ".otf", ".woff", ".woff2"}
+    if _UI_REMOTE_ENABLED and (req_path_l.startswith(("assets/", "media/")) or is_font):
         remote_url = f"{_UI_REMOTE_ORIGIN}/{req_path}"
         with _UI_REMOTE_CACHE_LOCK:
             cached = _UI_REMOTE_CACHE.get(remote_url)
@@ -863,9 +1383,23 @@ def api_status(job_id: str) -> dict[str, Any]:
             "query": job.query,
             "sites": job.sites,
             "done": bool(job.done),
+            "cancelled": bool(job.cancelled),
+            "first_page_ready": bool(job.first_page_ready),
             "total_results": int(len(job.results)),
             "sites_status": sites_status,
         }
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def api_cancel(job_id: str) -> dict[str, Any]:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    with job.lock:
+        job.cancelled = True
+        job.done = True
+    return {"job_id": job_id, "cancelled": True}
 
 
 @app.get("/api/jobs/{job_id}/results")
@@ -894,13 +1428,17 @@ def api_results(
         items_all = list(job.results)
         done = bool(job.done)
 
-    site_f = (site or "").strip().lower()
-    wh_f = (warehouse or "").strip().lower()
+    def _tr_norm(s: str) -> str:
+        repl = str.maketrans({"ı": "i", "ğ": "g", "ş": "s", "ç": "c", "ö": "o", "ü": "u"})
+        return (s or "").strip().lower().translate(repl)
+
+    site_f = _tr_norm(site or "")
+    wh_f = _tr_norm(warehouse or "")
     filtered: list[dict[str, Any]] = []
     for it in items_all:
         if not isinstance(it, dict):
             continue
-        if site_f and str(it.get("site") or "").strip().lower() != site_f:
+        if site_f and _tr_norm(str(it.get("site") or "")) != site_f:
             continue
 
         if in_stock:
@@ -944,7 +1482,7 @@ def api_results(
                 for x in ws:
                     if not isinstance(x, dict):
                         continue
-                    name = str(x.get("warehouse") or "").strip().lower()
+                    name = _tr_norm(str(x.get("warehouse") or ""))
                     if wh_f in name:
                         found = True
                         break
@@ -953,10 +1491,117 @@ def api_results(
 
         filtered.append(it)
 
+    def _sort_key(it: dict[str, Any]) -> tuple[str, str, str, str]:
+        return (
+            str(it.get("stock_code") or "").strip().lower(),
+            str(it.get("oem_code") or "").strip().lower(),
+            str(it.get("product_name") or "").strip().lower(),
+            str(it.get("site") or "").strip().lower(),
+        )
+
+    try:
+        filtered.sort(key=_sort_key)
+    except Exception:
+        pass
+
     total = len(filtered)
     start = (page - 1) * page_size
     end = start + page_size
-    items = filtered[start:end]
+
+    def _canonical_wh_slot(name: str) -> int:
+        n_raw = (name or "").strip().lower()
+        if not n_raw:
+            return 5
+
+        repl = str.maketrans({"ı": "i", "ğ": "g", "ş": "s", "ç": "c", "ö": "o", "ü": "u"})
+        n = n_raw.translate(repl)
+        n = " ".join(n.replace("/", " ").replace("-", " ").split())
+
+        n_compact = n.replace(" ", "")
+
+        # Depo 5: numeric or code-like depots (e.g. 20, 38, D999)
+        if n_compact.isdigit():
+            return 4
+        if (len(n_compact) >= 2) and (n_compact[0] == "d") and n_compact[1:].isdigit():
+            return 4
+
+        # Depo 4 (Marmara / Istanbul alt depoları) should win over generic 'ist'
+        if any(k in n for k in ("gebze", "ikitelli", "avrupa", "anadolu", "marmara", "psa")):
+            return 3
+        if any(k in n_compact for k in ("depo1", "depo2", "istanbul2", "ist2")):
+            return 3
+
+        # Depo 1 (Istanbul)
+        if "istanbul" in n:
+            return 0
+        if any(k in n for k in ("ist av", "ist hd")):
+            return 0
+        if n_compact.startswith("ist"):
+            return 0
+
+        # Depo 2 (Izmir)
+        if any(k in n for k in ("izmir", "izm")):
+            return 1
+
+        # Depo 3 (Ankara)
+        if any(k in n for k in ("ankara", "ank")):
+            return 2
+        if "06" in n_compact:
+            return 2
+
+        # Depo 5 (Other cities + depot types)
+        if any(
+            k in n
+            for k in (
+                "denizli",
+                "bursa",
+                "adana",
+                "adn",
+                "samsun",
+                "gaziantep",
+                "erz",
+                "erzurum",
+                "acik depo",
+                "acik",
+                "merkez depo",
+                "merkez",
+                "tedarik depo",
+                "tedarik",
+            )
+        ):
+            return 4
+
+        return 5
+
+    def _warehouse_slots(item: dict[str, Any], max_slots: int = 6) -> list[int]:
+        ws = item.get("warehouse_stock")
+        if not isinstance(ws, list) or not ws:
+            return [0] * max_slots
+
+        out = [0] * max_slots
+        for x in ws:
+            if not isinstance(x, dict):
+                continue
+            wh = str(x.get("warehouse") or "").strip()
+            try:
+                st = int(x.get("stock") or 0)
+            except Exception:
+                st = 0
+            if st <= 0:
+                continue
+            idx = _canonical_wh_slot(wh)
+            if 0 <= idx < max_slots:
+                out[idx] += int(st)
+        return out
+
+    items_raw = filtered[start:end]
+    items: list[dict[str, Any]] = []
+    for it in items_raw:
+        if not isinstance(it, dict):
+            continue
+        it2 = dict(it)
+        it2["warehouse_slots"] = _warehouse_slots(it2)
+        items.append(it2)
     has_more = end < total or not done
 
     return {

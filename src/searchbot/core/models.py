@@ -22,6 +22,11 @@ class NormalizedProduct(BaseModel):
     net_price_without_vat: Decimal | None = None
     net_price_with_vat: Decimal | None = None
     cost: Decimal | None = None
+    discount_rate: Decimal | None = None
+    currency: str | None = None
+    unit_price: Decimal | None = None
+    vat_included_price: Decimal | None = None
+    fx_prices: dict[str, Decimal] | None = None
     
     # Depo bilgileri (warehouse_id -> {amount, state, rack_address})
     availability: dict[str, Any] | None = None

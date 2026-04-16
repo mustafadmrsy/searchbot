@@ -82,10 +82,63 @@ class AkSayProvider(Provider):
             oem_code_span = name_td.find("span", class_="StockCode") if name_td else None
             oem_code = oem_code_span.get_text(strip=True) if oem_code_span else None
 
-            price_td = tr.find("td", attrs={"name": "SIZEOZEL"})
-            price_span = price_td.find("span", id=lambda s: s and s.startswith("id_DiscountedPrice")) if price_td else None
-            price_text = price_span.get_text(strip=True) if price_span else None
-            price = self._parse_price(price_text)
+            currency = None
+            unit_price = None
+            discount_rate = None
+            vat_included_price = None
+
+            unit_td = tr.find("td", attrs={"name": "BIRIMFIYAT"})
+            if unit_td:
+                unit_txt = unit_td.get_text(" ", strip=True)
+                if unit_txt:
+                    currency = self._guess_currency(unit_txt)
+                    unit_price = self._parse_price(unit_txt)
+
+            size_td = tr.find("td", attrs={"name": "SIZEOZEL"})
+            if size_td:
+                size_txt = size_td.get_text(" ", strip=True)
+                if size_txt:
+                    if currency is None:
+                        currency = self._guess_currency(size_txt)
+                    discount_rate = self._parse_discount_rate(size_txt)
+
+            fx_prices: dict[str, Decimal] = {}
+            price_td = tr.find("td", attrs={"name": "FIYAT"}) or tr.find("td", attrs={"name": "Fiyat"})
+            price_txt = price_td.get_text("\n", strip=True) if price_td else None
+
+            main_try_price = None
+            if price_txt:
+                # Example lines: "992,34 TL" then "18,82 EUR" then "22,19 USD"
+                for line in [x.strip() for x in price_txt.split("\n") if x.strip()]:
+                    cur = self._guess_currency(line)
+                    val = self._parse_price(line)
+                    if val is None:
+                        continue
+                    if cur == "TRY" and main_try_price is None:
+                        main_try_price = val
+                    elif cur in ("EUR", "USD", "TRY"):
+                        fx_prices[cur] = val
+
+            discounted_td = tr.find("td", attrs={"name": "SIZEOZEL"})
+            discounted_span = (
+                discounted_td.find("span", id=lambda s: s and s.startswith("id_DiscountedPrice"))
+                if discounted_td
+                else None
+            )
+            discounted_txt = discounted_span.get_text(strip=True) if discounted_span else None
+
+            # Prefer main TRY price from FIYAT cell; otherwise fall back to discounted/parsed text.
+            price = main_try_price
+            if price is None:
+                price = self._parse_price(discounted_txt or (price_txt or ""))
+            if currency is None:
+                currency = "TRY" if main_try_price is not None else self._guess_currency(discounted_txt or price_txt or "")
+
+            kdv_td = tr.find("td", attrs={"name": "KDVDAHIL"}) or tr.find("td", attrs={"name": "KDVDHIL"})
+            if kdv_td:
+                kdv_txt = kdv_td.get_text(" ", strip=True)
+                if kdv_txt:
+                    vat_included_price = self._parse_price(kdv_txt)
 
             stock_td = tr.find("td", attrs={"name": "MIKTAR"})
             stock_p = stock_td.find("p", class_="blackBold") if stock_td else None
@@ -112,30 +165,32 @@ class AkSayProvider(Provider):
                             
                             if bold_span:
                                 stock_text = bold_span.get_text(strip=True)
+                                stock_amount = None
                                 try:
-                                    stock_amount = int(stock_text)
-                                    # Warehouse name is the text before the stock amount
-                                    warehouse_name = label_text.replace(stock_text, "").strip()
+                                    digits = "".join(ch for ch in stock_text if ch.isdigit())
+                                    if digits:
+                                        stock_amount = int(digits)
+                                    elif "20+" in stock_text:
+                                        stock_amount = 20
+                                except Exception:
+                                    stock_amount = None
+
+                                if stock_amount is not None:
+                                    warehouse_name = label_text.replace(stock_text, " ").strip()
+                                    warehouse_name = " ".join(warehouse_name.split())
                                     if stock_amount > 0 and warehouse_name:
-                                        warehouse_stock.append({
-                                            "warehouse": warehouse_name,
-                                            "stock": stock_amount
-                                        })
-                                except:
-                                    pass
+                                        warehouse_stock.append({"warehouse": warehouse_name, "stock": stock_amount})
                             else:
                                 # Fallback: split by last space
                                 parts = label_text.rsplit(maxsplit=1)
                                 if len(parts) == 2:
                                     warehouse_name = parts[0]
                                     try:
-                                        stock_amount = int(parts[1])
+                                        digits = "".join(ch for ch in str(parts[1]) if ch.isdigit())
+                                        stock_amount = int(digits) if digits else (20 if "20+" in str(parts[1]) else 0)
                                         if stock_amount > 0:
-                                            warehouse_stock.append({
-                                                "warehouse": warehouse_name,
-                                                "stock": stock_amount
-                                            })
-                                    except:
+                                            warehouse_stock.append({"warehouse": warehouse_name, "stock": stock_amount})
+                                    except Exception:
                                         pass
 
             if not product_name:
@@ -151,11 +206,39 @@ class AkSayProvider(Provider):
                     brand=brand,
                     oem_code=oem_code,
                     price=price,
+                    currency=currency,
+                    unit_price=unit_price,
+                    discount_rate=discount_rate,
+                    vat_included_price=vat_included_price,
+                    fx_prices=fx_prices if fx_prices else None,
                     stock=stock,
                     warehouse_stock=warehouse_stock,
                 )
             )
         return rows
+
+    def _guess_currency(self, text: str) -> str | None:
+        t = (text or "").upper()
+        if "EUR" in t or "€" in t:
+            return "EUR"
+        if "USD" in t or "$" in t:
+            return "USD"
+        if "TRY" in t or "TL" in t or "₺" in t:
+            return "TRY"
+        return None
+
+    def _parse_discount_rate(self, text: str) -> Decimal | None:
+        if not text:
+            return None
+        t = text.replace("%", " ")
+        m = re.search(r"(\d{1,3}(?:[\.,]\d{1,2})?)\s*(?:iskonto|indirim)", t, flags=re.IGNORECASE)
+        if not m:
+            return None
+        raw = (m.group(1) or "").strip().replace(".", "").replace(",", ".")
+        try:
+            return Decimal(raw)
+        except Exception:
+            return None
 
     def _extract_page_numbers(self, soup: BeautifulSoup) -> list[int]:
         pages: set[int] = set()

@@ -64,7 +64,7 @@ class Settings(BaseSettings):
     otba_extra_headers_json: str | None = None
 
     otba_use_playwright: bool = False
-    otba_playwright_headless: bool = False
+    otba_playwright_headless: bool = True
     otba_playwright_profile_dir: str = ".playwright/otobalaban"
     otba_playwright_login_timeout_seconds: int = 180
     otba_playwright_cdp_url: str | None = None
@@ -94,7 +94,7 @@ class Settings(BaseSettings):
     dega_username: str | None = None
     dega_password: str | None = None
     dega_use_playwright: bool = False
-    dega_playwright_headless: bool = False
+    dega_playwright_headless: bool = True
     dega_playwright_profile_dir: str = ".playwright/dega"
     dega_playwright_login_timeout_seconds: int = 180
 
@@ -116,7 +116,7 @@ class Settings(BaseSettings):
     ada_not_in_stock_option: int | None = None
     ada_verify_ssl: bool = True
     ada_use_playwright: bool = False
-    ada_playwright_headless: bool = False
+    ada_playwright_headless: bool = True
     ada_playwright_profile_dir: str = ".playwright/adaoto"
     ada_playwright_login_timeout_seconds: int = 180
     ada_playwright_cdp_url: str | None = None
@@ -141,7 +141,7 @@ class Settings(BaseSettings):
     omur_username: str | None = None
     omur_password: str | None = None
     omur_use_playwright: bool = False
-    omur_playwright_headless: bool = False
+    omur_playwright_headless: bool = True
     omur_playwright_profile_dir: str = ".playwright/omuroto"
     omur_playwright_login_timeout_seconds: int = 180
 
@@ -151,7 +151,7 @@ class Settings(BaseSettings):
     martas_password: str | None = None
     martas_user_agent: str | None = None
     martas_use_playwright: bool = True
-    martas_playwright_headless: bool = False
+    martas_playwright_headless: bool = True
     martas_playwright_profile_dir: str = ".playwright/martas"
     martas_playwright_login_timeout_seconds: int = 180
 

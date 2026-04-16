@@ -269,7 +269,7 @@ class MartasProvider(Provider):
             except Exception as e:
                 logger.debug(f"Martas: Popup check failed: {e}")
 
-            # Token kontrolü - storage'da 't' var mı? (login sonrası biraz gecikebilir)
+            # Token kontrolü - storage'da token var mı? (login sonrası biraz gecikebilir)
             deadline = time.time() + int(settings.martas_playwright_login_timeout_seconds or 180)
             token = ""
             while time.time() < deadline:
@@ -293,13 +293,35 @@ class MartasProvider(Provider):
 
                 try:
                     token = page.evaluate(
-                        "() => (window.sessionStorage && window.sessionStorage.getItem('t')) || (window.localStorage && window.localStorage.getItem('t')) || ''"
+                        """() => {
+                          const ss = window.sessionStorage || {};
+                          const ls = window.localStorage || {};
+                          const keys = ['t','token','access_token','accessToken','jwt','bearer'];
+                          for (const k of keys) {
+                            const v = (ss.getItem && ss.getItem(k)) || (ls.getItem && ls.getItem(k));
+                            if (v && String(v).trim()) return String(v).trim();
+                          }
+                          // Sometimes token is stored as JSON
+                          const cand = (ls.getItem && (ls.getItem('auth') || ls.getItem('user') || ls.getItem('session'))) || '';
+                          if (cand) {
+                            try {
+                              const o = JSON.parse(cand);
+                              const v2 = o && (o.t || o.token || o.access_token || o.accessToken);
+                              if (v2 && String(v2).trim()) return String(v2).trim();
+                            } catch(e) {}
+                          }
+                          return '';
+                        }"""
                     )
                 except Exception:
                     token = ""
 
                 if token and str(token).strip():
                     logger.info("Martas: Login successful! Token found.")
+                    try:
+                        self._auth.set(self.site, "token", str(token).strip())
+                    except Exception:
+                        pass
                     return
 
                 # Eğer hala login sayfasındaysak, beklemeye devam et
@@ -598,12 +620,76 @@ class MartasProvider(Provider):
             oem_code = row.get("OemNr", "")
 
             # Stok kodu - DOM'dan gelen temiz kodu kullan (PUR-LS1042 gibi)
-            stock_code = row.get("_product_code_dom", "")
+            stock_code = (row.get("_product_code_dom") or "").strip()
+            if not stock_code:
+                for k in ("SupplierNr", "StockCode", "ProductCode", "Code", "StokKodu"):
+                    v = row.get(k)
+                    if isinstance(v, str) and v.strip():
+                        stock_code = v.strip()
+                        break
+                    if v is not None:
+                        try:
+                            sv = str(v).strip()
+                            if sv:
+                                stock_code = sv
+                                break
+                        except Exception:
+                            pass
+            if not stock_code:
+                stock_code = (oem_code or "").strip()
 
             # Fiyatlar
             list_price = self._to_decimal(row.get("ListPriceWoVAT"))
+            if list_price is None:
+                for k in ("ListPrice", "ListPriceWoVat", "ListPriceWoVAT", "ListPriceWVat"):
+                    if row.get(k) is None:
+                        continue
+                    list_price = self._to_decimal(row.get(k))
+                    if list_price is not None:
+                        break
+
             net_price_without_vat = self._to_decimal(row.get("NetPriceWoVat"))
+            if net_price_without_vat is None:
+                for k in ("NetPrice", "Price", "NetPriceWithoutVat"):
+                    if row.get(k) is None:
+                        continue
+                    net_price_without_vat = self._to_decimal(row.get(k))
+                    if net_price_without_vat is not None:
+                        break
+
             net_price_with_vat = self._to_decimal(row.get("NetPriceWVat"))
+            if net_price_with_vat is None:
+                for k in ("NetPriceWithVat", "VatIncludedPrice"):
+                    if row.get(k) is None:
+                        continue
+                    net_price_with_vat = self._to_decimal(row.get(k))
+                    if net_price_with_vat is not None:
+                        break
+
+            cost = None
+            for k in ("Cost", "KdvliMaliyet", "KDVliMaliyet", "KdvSizMaliyet", "KDVsizMaliyet"):
+                if row.get(k) is None:
+                    continue
+                cost = self._to_decimal(row.get(k))
+                if cost is not None:
+                    break
+
+            discount_rate = None
+            for k in ("Discount", "DiscountRate", "Iskonto", "IskontoOrani", "IskontoYuzde"):
+                if row.get(k) is None:
+                    continue
+                discount_rate = self._to_decimal(row.get(k))
+                if discount_rate is not None:
+                    break
+
+            currency = None
+            try:
+                c = row.get("Currency")
+                currency = str(c).strip() if c is not None else None
+            except Exception:
+                currency = None
+            if not currency:
+                currency = "TRY"
 
             # DOM'dan gelen depo isimleri
             dom_warehouse_names = row.get("_warehouse_names", {})
@@ -650,6 +736,9 @@ class MartasProvider(Provider):
                 list_price=list_price,
                 net_price_without_vat=net_price_without_vat,
                 net_price_with_vat=net_price_with_vat,
+                cost=cost,
+                discount_rate=discount_rate,
+                currency=currency,
                 availability=warehouses if warehouses else None,
                 unit=unit,
                 min_order_quantity=min_order,

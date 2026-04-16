@@ -352,12 +352,76 @@ class OtobalabanProvider(Provider):
             if not name:
                 continue
 
-            price = None
-            if it.get("NetPriceWoVat") is not None:
+            list_price = None
+            net_price_without_vat = None
+            net_price_with_vat = None
+            cost = None
+            currency = None
+
+            for k in ("Currency", "Cur", "Money"):
+                if it.get(k) is None:
+                    continue
                 try:
-                    price = Decimal(str(it.get("NetPriceWoVat")))
+                    currency = str(it.get(k) or "").strip() or None
                 except Exception:
-                    price = None
+                    currency = None
+                if currency:
+                    break
+            if not currency:
+                currency = "TRY"
+
+            for k in ("ListPrice", "ListPriceWoVAT", "ListPriceWoVat", "ListPriceWVat"):
+                if it.get(k) is None:
+                    continue
+                try:
+                    list_price = Decimal(str(it.get(k)))
+                except Exception:
+                    list_price = None
+                if list_price is not None:
+                    break
+
+            for k in ("NetPriceWoVat", "NetPriceWithoutVat", "NetPrice", "Price"):
+                if it.get(k) is None:
+                    continue
+                try:
+                    net_price_without_vat = Decimal(str(it.get(k)))
+                except Exception:
+                    net_price_without_vat = None
+                if net_price_without_vat is not None:
+                    break
+
+            for k in ("NetPriceWVat", "NetPriceWithVat", "VatIncludedPrice"):
+                if it.get(k) is None:
+                    continue
+                try:
+                    net_price_with_vat = Decimal(str(it.get(k)))
+                except Exception:
+                    net_price_with_vat = None
+                if net_price_with_vat is not None:
+                    break
+
+            for k in ("Cost", "KdvliMaliyet", "KDVliMaliyet", "KdvSizMaliyet", "KDVsizMaliyet"):
+                if it.get(k) is None:
+                    continue
+                try:
+                    cost = Decimal(str(it.get(k)))
+                except Exception:
+                    cost = None
+                if cost is not None:
+                    break
+
+            discount_rate = None
+            for k in ("Discount", "DiscountRate", "Iskonto", "IskontoOrani", "IskontoYuzde"):
+                if it.get(k) is None:
+                    continue
+                try:
+                    discount_rate = Decimal(str(it.get(k)))
+                except Exception:
+                    discount_rate = None
+                if discount_rate is not None:
+                    break
+
+            price = net_price_without_vat
 
             stock = None
             if it.get("StockAmount") is not None:
@@ -383,16 +447,29 @@ class OtobalabanProvider(Provider):
             if api_warehouse_stock and isinstance(api_warehouse_stock, list):
                 warehouse_stock = api_warehouse_stock
 
+            oem_code = str(it.get("OemNr") or it.get("OemCode") or it.get("OEM") or "").strip() or None
+
             stock_code = str(it.get("DOMProductCode") or "").strip()
             if not stock_code:
-                stock_code = str(it.get("OemNr") or it.get("OemCode") or it.get("OEM") or "").strip()
+                for k in ("SupplierNr", "StockCode", "StokKodu", "Code"):
+                    v = it.get(k)
+                    if isinstance(v, str) and v.strip():
+                        stock_code = v.strip()
+                        break
+                    if v is not None:
+                        try:
+                            sv = str(v).strip()
+                            if sv:
+                                stock_code = sv
+                                break
+                        except Exception:
+                            pass
             if not stock_code:
                 pc = str(it.get("ProductCode") or "").strip()
-                pc_low = pc.lower()
-                hex_chars = set("0123456789abcdef")
-                looks_hex = bool(pc) and len(pc) >= 24 and all(ch in hex_chars for ch in pc_low)
-                if not looks_hex:
+                if pc:
                     stock_code = pc
+            if not stock_code and oem_code:
+                stock_code = str(oem_code)
 
             image_url = None
             if it.get("PictureExists") or it.get("PictureState") == 1:
@@ -403,10 +480,16 @@ class OtobalabanProvider(Provider):
                     site=self.site,
                     product_name=name,
                     brand=it.get("Brand"),
-                    oem_code=stock_code or None,
+                    oem_code=oem_code,
                     stock_code=stock_code or None,
                     price=price,
                     stock=stock,
+                    list_price=list_price,
+                    net_price_without_vat=net_price_without_vat,
+                    net_price_with_vat=net_price_with_vat,
+                    cost=cost,
+                    discount_rate=discount_rate,
+                    currency=currency,
                     warehouse_stock=warehouse_stock if warehouse_stock else None,
                     image_url=image_url,
                 )
